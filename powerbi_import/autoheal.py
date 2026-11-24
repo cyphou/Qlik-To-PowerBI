@@ -9,23 +9,26 @@ from __future__ import annotations
 import glob
 import os
 import re
+import shutil
+import tempfile
 from dataclasses import asdict, dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 from powerbi_import.m_healing import heal_m
-from powerbi_import.openability import extract_m_partitions
+from powerbi_import.openability import (
+    ValidatorUnavailableError, _require_validator, _run_validator,
+    _unavailable_validator, extract_m_partitions,
+)
 
 try:
     from powerbi_import.dax_validator import validate_dax_expression
-except Exception:  # pragma: no cover
-    def validate_dax_expression(expr):  # type: ignore
-        return []
+except Exception as exc:  # pragma: no cover
+    validate_dax_expression = _unavailable_validator("DAX", exc)
 
 try:
     from powerbi_import.m_validator import validate_m_query
-except Exception:  # pragma: no cover
-    def validate_m_query(expr):  # type: ignore
-        return []
+except Exception as exc:  # pragma: no cover
+    validate_m_query = _unavailable_validator("M", exc)
 
 
 _MEASURE_RE = re.compile(r"^(\s*measure\s+(?:'(?:[^']|'')+'|[^=\n]+?)\s*=\s*)(.+?)\s*$")
@@ -91,22 +94,26 @@ class StaticValidatorSource:
 
     def collect(self, project_dir: str) -> List[ErrorRecord]:
         errors: List[ErrorRecord] = []
+        _require_validator(validate_dax_expression, "DAX")
+        _require_validator(validate_m_query, "M")
         for tmdl in _iter_tmdl(project_dir):
             try:
                 text = _read(tmdl)
             except OSError:
                 continue
-            for line in text.splitlines():
-                m = _MEASURE_RE.match(line)
-                if not m:
-                    continue
-                name = _measure_name(line)
-                for issue in validate_dax_expression(m.group(2)):
-                    errors.append(ErrorRecord("dax", tmdl, name or "measure", issue))
-            for pname, m_expr in extract_m_partitions(text):
-                if not m_expr.strip():
-                    continue
-                for issue in validate_m_query(m_expr):
+            errors.extend(self.collect_text(tmdl, text))
+        return errors
+
+    def collect_text(self, tmdl: str, text: str) -> List[ErrorRecord]:
+        errors: List[ErrorRecord] = []
+        for line in text.splitlines():
+            m = _MEASURE_RE.match(line)
+            if m:
+                for issue in _run_validator(validate_dax_expression, m.group(2), "DAX"):
+                    errors.append(ErrorRecord("dax", tmdl, _measure_name(line) or "measure", issue))
+        for pname, m_expr in extract_m_partitions(text):
+            if m_expr.strip():
+                for issue in _run_validator(validate_m_query, m_expr, "M"):
                     errors.append(ErrorRecord("m", tmdl, pname, issue))
         return errors
 
@@ -132,36 +139,55 @@ class AutoHealer:
             )
             return report
 
-        for _ in range(self.max_iterations):
-            report.iterations += 1
-            changed = False
+        try:
+            _require_validator(validate_dax_expression, "DAX")
+            _require_validator(validate_m_query, "M")
+            originals = {}
             for tmdl in _iter_tmdl(project_dir):
                 try:
-                    original = _read(tmdl)
+                    originals[tmdl] = _read(tmdl)
                 except OSError:
                     continue
-                after_dax, dax_actions = _heal_measure_lines(
-                    original,
-                    tmdl,
-                    rewrite_policy=self.rewrite_policy,
-                )
-                after_m, m_actions = _heal_m_partitions(
-                    after_dax,
-                    tmdl,
-                    rewrite_policy=self.rewrite_policy,
-                )
-                if after_m != original:
-                    _write(tmdl, after_m)
-                    changed = True
-                report.actions.extend(dax_actions)
-                report.actions.extend(m_actions)
-
-            residual = self.error_source.collect(project_dir)
-            report.remaining_errors = residual
-            if not residual or not changed:
-                break
-
-        report.remaining_errors = self.error_source.collect(project_dir)
+            staged = dict(originals)
+            # Validate original expressions too, before any repair can be committed.
+            for path, text in staged.items():
+                StaticValidatorSource().collect_text(path, text)
+            for _ in range(self.max_iterations):
+                report.iterations += 1
+                changed = False
+                for tmdl, original in list(staged.items()):
+                    after_dax, dax_actions = _heal_measure_lines(
+                        original, tmdl, rewrite_policy=self.rewrite_policy,
+                    )
+                    after_m, m_actions = _heal_m_partitions(
+                        after_dax, tmdl, rewrite_policy=self.rewrite_policy,
+                    )
+                    staged[tmdl] = after_m
+                    changed |= after_m != original
+                    report.actions.extend(dax_actions)
+                    report.actions.extend(m_actions)
+                if type(self.error_source) is StaticValidatorSource:
+                    residual = [error for path, text in staged.items()
+                                for error in self.error_source.collect_text(path, text)]
+                else:
+                    with tempfile.TemporaryDirectory(prefix="autoheal-") as temp:
+                        copy = os.path.join(temp, "project")
+                        shutil.copytree(project_dir, copy)
+                        for path, text in staged.items():
+                            _write(os.path.join(copy, os.path.relpath(path, project_dir)), text)
+                        residual = self.error_source.collect(copy)
+                        for error in residual:
+                            if isinstance(error.file, str):
+                                error.file = error.file.replace(copy, project_dir)
+                report.remaining_errors = residual
+                if not residual or not changed:
+                    break
+            for path, text in staged.items():
+                if text != originals[path]:
+                    _write(path, text)
+        except ValidatorUnavailableError as exc:
+            report.actions.clear()
+            report.remaining_errors = [ErrorRecord("validation", project_dir, "validator", str(exc))]
         return report
 
 
@@ -207,7 +233,7 @@ def heal_dax_expression(expr: str, rewrite_policy: str = _DEFAULT_REWRITE_POLICY
     if open_paren > close_paren:
         fixed += ")" * (open_paren - close_paren)
 
-    if fixed != original and not validate_dax_expression(fixed):
+    if fixed != original and not _run_validator(validate_dax_expression, fixed, "DAX"):
         return fixed, True
     return original, False
 
@@ -274,7 +300,7 @@ def _heal_m_partitions(text: str, tmdl_path: str, rewrite_policy: str = _DEFAULT
         healed = heal_m(original_m, rewrite_policy=policy)
         if not healed.changed:
             continue
-        if validate_m_query(healed.healed):
+        if _run_validator(validate_m_query, healed.healed, "M"):
             continue
         healed_lines = healed.healed.splitlines()
         replacement = [("\t\t\t\t" + ln) for ln in healed_lines]

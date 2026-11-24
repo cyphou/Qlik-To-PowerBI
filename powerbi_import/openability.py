@@ -27,16 +27,46 @@ import re
 from dataclasses import dataclass, field, asdict
 from typing import Dict, List, Tuple
 
+class ValidatorUnavailableError(RuntimeError):
+    """A required validator could not be imported or executed."""
+
+
+def _unavailable_validator(kind, exc):
+    # Keep the exception type, not its potentially sensitive message.
+    reason = type(exc).__name__
+    def unavailable(_expression):
+        raise ValidatorUnavailableError(f"validator_unavailable: {kind} import ({reason})")
+    unavailable.validator_unavailable = True
+    return unavailable
+
+
+def _require_validator(validator, kind):
+    if getattr(validator, "validator_unavailable", False) or not callable(validator):
+        if callable(validator):
+            validator("")
+        raise ValidatorUnavailableError(f"validator_unavailable: {kind} import")
+
+
+def _run_validator(validator, expression, kind):
+    _require_validator(validator, kind)
+    try:
+        return list(validator(expression))
+    except ValidatorUnavailableError:
+        raise
+    except Exception as exc:
+        raise ValidatorUnavailableError(
+            f"validator_unavailable: {kind} execution ({type(exc).__name__})"
+        ) from exc
+
+
 try:
     from powerbi_import.dax_validator import validate_dax_expression
-except Exception:  # noqa: BLE001
-    def validate_dax_expression(expr):  # type: ignore
-        return []
+except Exception as exc:  # noqa: BLE001
+    validate_dax_expression = _unavailable_validator("DAX", exc)
 try:
     from powerbi_import.m_validator import validate_m_query
-except Exception:  # noqa: BLE001
-    def validate_m_query(text):  # type: ignore
-        return []
+except Exception as exc:  # noqa: BLE001
+    validate_m_query = _unavailable_validator("M", exc)
 
 # TMDL partition of type ``m`` and its ``source =`` block (M lines are indented
 # with exactly 4 tabs by the generator; see tmdl_generator._write_partition).
@@ -179,6 +209,10 @@ def _check_tmdl_present(project_dir) -> CheckResult:
 def _check_power_query(project_dir) -> CheckResult:
     """Validate every M partition — the Power Query generation focus."""
     issues = []
+    try:
+        _require_validator(validate_m_query, "M")
+    except ValidatorUnavailableError as exc:
+        return CheckResult("power_query", False, "error", [str(exc)])
     for tmdl in _tmdl_files(project_dir):
         try:
             text = _read(tmdl)
@@ -187,7 +221,12 @@ def _check_power_query(project_dir) -> CheckResult:
         for name, m_expr in extract_m_partitions(text):
             if not m_expr.strip():
                 continue
-            for problem in validate_m_query(m_expr):
+            try:
+                problems = _run_validator(validate_m_query, m_expr, "M")
+            except ValidatorUnavailableError as exc:
+                issues.append(str(exc))
+                return CheckResult("power_query", False, "error", issues)
+            for problem in problems:
                 issues.append(f"{os.path.relpath(tmdl, project_dir)} :: "
                               f"partition '{name}': {problem}")
     return CheckResult("power_query", not issues, "error", issues)
@@ -237,13 +276,22 @@ def _check_shared_expressions(project_dir) -> CheckResult:
 
 def _check_dax(project_dir) -> CheckResult:
     issues = []
+    try:
+        _require_validator(validate_dax_expression, "DAX")
+    except ValidatorUnavailableError as exc:
+        return CheckResult("dax", False, "error", [str(exc)])
     for tmdl in _tmdl_files(project_dir):
         try:
             for line in _read(tmdl).splitlines():
                 m = _MEASURE_RE.match(line)
                 if not m:
                     continue
-                for problem in validate_dax_expression(m.group(1)):
+                try:
+                    problems = _run_validator(validate_dax_expression, m.group(1), "DAX")
+                except ValidatorUnavailableError as exc:
+                    issues.append(str(exc))
+                    return CheckResult("dax", False, "error", issues)
+                for problem in problems:
                     issues.append(f"{os.path.relpath(tmdl, project_dir)}: {problem}")
         except OSError:
             continue

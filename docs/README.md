@@ -39,6 +39,8 @@ Central navigation for all project documentation.
 
 ## Reports and Roadmaps
 
+- [Development Roadmap — 2026-11-24](reports/DEV_ROADMAP_2026-11-24.md)
+- [Tableau Comparison and Next Updates — 2026-11-24](reports/TABLEAU_COMPARISON_NEXT_UPDATES_2026-11-24.md)
 - [Reports Index](reports/INDEX_2026-06-24.md)
 - [Gap Analysis](reports/GAP_ANALYSIS.md)
 - [Roadmap Status](reports/ROADMAP_STATUS_2026-06-24.md)

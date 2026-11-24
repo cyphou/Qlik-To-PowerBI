@@ -9,3 +9,7 @@
 # Server connectivity:
 #   qlik_server_client — Qlik Sense Enterprise / Cloud REST API client
 __version__ = '12.0.0'
+
+from .conversion_scanner import scan_intermediate, scan_intermediate_directory
+
+__all__ = ["scan_intermediate", "scan_intermediate_directory"]
