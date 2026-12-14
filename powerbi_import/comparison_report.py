@@ -265,6 +265,36 @@ def _esc(text):
     return html_mod.escape(str(text)) if text else ''
 
 
+def _conversion_risk_summary(extract_dir):
+    """Render aggregate scanner output only; never render input data or paths."""
+    try:
+        from qlik_export import scan_intermediate_directory
+        scan = scan_intermediate_directory(extract_dir)
+    except Exception:
+        return ('<section><h2>Qlik conversion risk inventory</h2>'
+                '<p>Unavailable: lexical scan could not be completed. '
+                'Conversion and parity were not verified.</p></section>')
+
+    counts = {}
+    for item in scan['diagnostics']:
+        feature = item['feature']
+        counts[feature] = counts.get(feature, 0) + 1
+    rows = ''.join(f'<tr><td>{_esc(feature)}</td><td>{count}</td></tr>'
+                   for feature, count in sorted(counts.items()))
+    return (
+        '<section><h2>Qlik conversion risk inventory</h2>'
+        f'<p>Partial lexical inventory: {len(scan["diagnostics"])} occurrences; '
+        f'{len(scan["input_issues"])} input or limit issues. '
+        'These are potential risks, not observed conversion outcomes. '
+        'Conversion, native execution and value parity were not verified. '
+        'An empty result does not imply support.</p>'
+        '<p>Coverage is limited to selected expressions, script calls, literal QVD '
+        'sources and explicit QVD types; dynamic sources and other syntax are omitted.</p>'
+        + ('<table><tr><th>Feature</th><th>Occurrences</th></tr>' + rows + '</table>' if rows else '')
+        + '</section>'
+    )
+
+
 def generate_comparison_report(
     extract_dir,
     pbip_dir,
@@ -347,6 +377,8 @@ def generate_comparison_report(
   <div class="card"><h3>Fidelity</h3><div class="val">{_esc(str(fidelity))}</div></div>
 </div>
 """)
+
+    parts.append(_conversion_risk_summary(extract_dir))
 
     # Add lineage visualization if enabled
     if include_lineage:

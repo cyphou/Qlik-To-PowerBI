@@ -490,6 +490,7 @@ class TestBatchMigration:
             output_format='pbip',
             bridge_tables='none',
             sample_data=None,
+            ensure_open=False,
         )
 
         with patch('migrate.run_extraction', return_value=True), \
@@ -624,7 +625,7 @@ class TestBatchParallel:
              patch('migrate._inventory_images_if_extracted', return_value={'row_count': 3}), \
              patch('migrate._inventory_power_queries_if_extracted', return_value={'query_files': 4}), \
              patch('migrate._evaluate_quality_gate', return_value={'passed': True}) as gate_mock:
-            result = migrate.run_batch_migration(str(tmp_dir), workers=2, gate='test')
+            result = migrate.run_batch_migration(str(tmp_dir), workers=2, gate='test', ensure_open=False)
 
         assert result == ExitCode.SUCCESS
         assert gate_mock.called

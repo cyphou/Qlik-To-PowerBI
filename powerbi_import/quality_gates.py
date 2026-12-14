@@ -7,6 +7,7 @@ Provides comprehensive pre-deployment checks and compliance validation.
 
 import json
 import logging
+import math
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Callable
 from enum import Enum
@@ -52,9 +53,10 @@ class GatePass:
     approval_required: bool = False
     approved_by: Optional[str] = None
     approval_timestamp: Optional[str] = None
+    readiness: Optional[Dict] = None
     
     def to_dict(self) -> Dict:
-        return {
+        result = {
             "app_id": self.app_id,
             "environment": self.environment.value,
             "overall_passed": self.overall_passed,
@@ -77,6 +79,9 @@ class GatePass:
                 for c in self.check_results
             ]
         }
+        if self.readiness is not None:
+            result["readiness"] = self.readiness
+        return result
 
 
 class QualityGate:
@@ -172,6 +177,62 @@ class QualityGate:
         )
         
         return gate_pass
+
+    def evaluate_with_evidence(self, app_id, environment, metrics, manifest):
+        """Combine the legacy gate with an explicit evidence-based decision.
+
+        Unlike evaluate(), this method requires a validated evidence manifest.
+        Neither a legacy approval flag nor a missing reference overrides failure.
+        """
+        from powerbi_import.readiness import evaluate_readiness
+
+        readiness = evaluate_readiness(manifest, environment)
+        if app_id != manifest.input_id:
+            raise ValueError("app_id must match the evidence input_id")
+        self._validate_evidence_metrics(metrics, environment)
+        gate_pass = self.evaluate(app_id, environment, metrics)
+        gate_pass.readiness = readiness.to_dict()
+        for check in readiness.checks:
+            if not check.required:
+                continue
+            message = f"Evidence {check.step}: {check.status.value} ({check.reason})"
+            gate_pass.check_results.append(GateCheckResult(
+                check_id=f"evidence_{check.step}", check_name=f"Evidence: {check.step}",
+                environment=environment, severity=GateSeverity.CRITICAL,
+                passed=check.acceptable, message=message,
+                remediation=None if check.acceptable else "Provide the required evidence reference"))
+            if not check.acceptable:
+                gate_pass.blocked_reasons.append(message)
+        gate_pass.overall_passed = gate_pass.overall_passed and readiness.ready
+        if environment == GateEnvironment.PROD and not readiness.ready:
+            gate_pass.approval_required = True
+        return gate_pass
+
+    @staticmethod
+    def _validate_evidence_metrics(metrics, environment):
+        """Reject absent or ambiguous inputs instead of using legacy defaults."""
+        if not isinstance(metrics, dict):
+            raise ValueError("metrics must be a dictionary")
+        counts = ["error_count", "pii_fields_detected", "pii_fields_masked"]
+        flags = []
+        if environment == GateEnvironment.PROD:
+            counts += ["image_count", "m_query_count"]
+            flags += ["images_reviewed", "m_queries_reviewed"]
+        if "rls_audit_passed" in metrics:
+            flags.append("rls_audit_passed")
+        fidelity = metrics.get("fidelity_score")
+        if (isinstance(fidelity, bool) or not isinstance(fidelity, (int, float)) or
+                not 0 <= fidelity <= 100 or not math.isfinite(fidelity)):
+            raise ValueError("fidelity_score must be an explicit finite percentage")
+        for key in counts:
+            value = metrics.get(key)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"{key} must be an explicit nonnegative integer")
+        if metrics["pii_fields_masked"] > metrics["pii_fields_detected"]:
+            raise ValueError("pii_fields_masked exceeds pii_fields_detected")
+        for key in flags:
+            if not isinstance(metrics.get(key), bool):
+                raise ValueError(f"{key} must be an explicit boolean")
     
     def _check_fidelity(
         self,

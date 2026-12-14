@@ -35,8 +35,15 @@ import shutil
 import re
 import concurrent.futures
 import threading
+import contextlib
+import contextvars
+import io
+import uuid
+import tempfile
+import hashlib
 from datetime import datetime
 from enum import IntEnum
+from typing import Optional
 
 
 # ── Structured exit codes ────────────────────────────────────────────
@@ -134,6 +141,230 @@ class MigrationStats:
 
 
 _stats = MigrationStats()
+
+# Scoped to the public entry point; absent on the legacy path.
+_evidence_context: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar('migration_evidence', default=None)
+_final_check_context: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar('final_project_check', default=None)
+_batch_evidence_lock = threading.Lock()
+
+
+def _intermediate_dir():
+    state = _evidence_context.get()
+    if state is not None and state.get('intermediate_dir'):
+        return state['intermediate_dir']
+    state = _final_check_context.get()
+    if state is not None and state.get('intermediate_dir'):
+        return state['intermediate_dir']
+    return os.path.join(os.path.dirname(__file__), 'qlik_export')
+
+
+def _final_check_unrun(reason):
+    from powerbi_import.final_project_check import FinalProjectResult, Stage
+    stage = Stage('not_run', reason)
+    return FinalProjectResult('not_run', stage, stage, stage, stage).to_dict()
+
+
+def _run_final_project_check(project_dir):
+    """Accept only a complete, internally consistent result; redact exceptions."""
+    try:
+        from powerbi_import.final_project_check import check_final_project
+        result = check_final_project(os.path.abspath(project_dir)).to_dict()
+        stages = ('structure', 'json_integrity', 'openability_preflight', 'stability')
+        outside = ('desktop_open', 'refresh', 'semantic_execution', 'value_parity', 'visual_parity', 'deployment')
+        counters = ('entries_checked', 'bytes_checked', 'warning_count')
+        if not isinstance(result, dict) or result.get('status') not in ('passed', 'failed', 'error'):
+            raise ValueError('incomplete result')
+        if set(result) != {'status', *stages, *outside, *counters}:
+            raise ValueError('unexpected result schema')
+        if any(not isinstance(result.get(name), dict) or
+               result[name].get('status') not in ('passed', 'failed', 'error', 'not_run') or
+               not isinstance(result[name].get('reason'), str) or not result[name]['reason']
+               for name in stages):
+            raise ValueError('incomplete stages')
+        if result['status'] == 'passed' and any(result[name]['status'] != 'passed' for name in stages):
+            raise ValueError('inconsistent result')
+        for name in outside:
+            if result.get(name) != {'status': 'not_run', 'reason': 'outside_scope'}:
+                raise ValueError('incomplete scope')
+        if any(type(result.get(name)) is not int or result[name] < 0 for name in counters):
+            raise ValueError('incomplete counters')
+        if result['status'] == 'passed' and (not result['entries_checked'] or not result['bytes_checked']):
+            raise ValueError('empty coverage')
+        json.dumps(result, allow_nan=False)
+        return result
+    except Exception:
+        from powerbi_import.final_project_check import FinalProjectResult, Stage
+        error = Stage('error', 'check_unavailable')
+        unrun = Stage('not_run', 'prerequisite_not_met')
+        return FinalProjectResult('error', error, unrun, unrun, unrun).to_dict()
+
+
+def _observe_evidence(step, status, reason):
+    state = _evidence_context.get()
+    if state is not None:
+        state['observations'][step] = (status, reason)
+
+
+def _scan_conversion_diagnostics():
+    """Scan only the current, successfully extracted application's directory."""
+    state = _evidence_context.get()
+    if not state or not state.get('conversion_enabled') or state['dry_run']:
+        return
+    state['conversion'] = {'status': 'error', 'reason': 'scanner_error', 'artifact': None}
+    from qlik_export.conversion_scanner import scan_intermediate_directory
+    result = scan_intermediate_directory(state['intermediate_dir'])
+    if result.get('scan_status') != 'partial':
+        raise ValueError('unexpected scanner status')
+    state['conversion_data'] = result
+    state['conversion'] = {'status': 'partial', 'reason': 'lexical_scan', 'artifact': None}
+
+
+def _write_conversion_diagnostics(state):
+    """Create a new private file without overwriting an existing file or link."""
+    data = state.get('conversion_data')
+    if data is None or state['dry_run']:
+        return None
+    filename = 'conversion-diagnostics-' + state['input_id'] + '.json'
+    path = os.path.join(state['output_dir'], filename)
+    content = (json.dumps(data, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0), 0o600)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(content)
+    except BaseException:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+    state['conversion']['artifact'] = filename
+    return filename, hashlib.sha256(content).hexdigest()
+
+
+def _cleanup_conversion_temp(state):
+    temporary = state.pop('temp_directory', None)
+    if temporary is None:
+        return True
+    try:
+        temporary.cleanup()
+        return True
+    except Exception:
+        return False
+
+
+def _write_guard_observation(state):
+    """Persist only the fixed-code, actually returned guard outcome."""
+    observation = state['observations'].get('guard')
+    if observation not in (('passed', 'guard_returned_openable'),
+                           ('failed', 'guard_returned_blocked')):
+        return None
+    filename = 'guard-observation-' + state['input_id'] + '.json'
+    path = os.path.join(state['output_dir'], filename)
+    content = (json.dumps({
+        'schema_version': '1.0', 'input_id': state['input_id'],
+        'kind': 'guard_return_observation', 'step': 'guard',
+        'status': observation[0], 'reason': observation[1],
+        'scope': 'return_value_only_not_final_project_or_desktop_validation',
+    }, indent=2) + '\n').encode('utf-8')
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0), 0o600)
+    try:
+        try:
+            stream = os.fdopen(fd, 'wb')
+        except BaseException:
+            os.close(fd)
+            raise
+        with stream:
+            stream.write(content)
+    except BaseException:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+    return filename, hashlib.sha256(content).hexdigest()
+
+
+def _finish_evidence(state):
+    """Export only fixed codes and observed outcomes, never source-derived names."""
+    from powerbi_import import __version__
+    from powerbi_import.evidence import Artifact, EvidenceManifest, EvidenceRecord, STEPS
+    from powerbi_import.quality_gates import GateEnvironment
+    from powerbi_import.readiness import evaluate_readiness, evaluate_readiness_verified
+
+    artifact = None
+    if state.get('conversion_enabled') and state.get('conversion_data') is not None and not state['dry_run']:
+        try:
+            os.makedirs(state['output_dir'], exist_ok=True)
+            artifact = _write_conversion_diagnostics(state)
+        except Exception:
+            state['conversion'] = {'status': 'error', 'reason': 'diagnostics_write_failed', 'artifact': None}
+            raise
+    guard_artifact = None
+    try:
+        if not state['dry_run']:
+            os.makedirs(state['output_dir'], exist_ok=True)
+            guard_artifact = _write_guard_observation(state)
+        records = []
+        for step in STEPS:
+            status, reason = state['observations'].get(step, ('not_run', 'not_observed'))
+            records.append(EvidenceRecord(
+                step, status, reason,
+                'qlik-to-powerbi' if status != 'not_run' else None,
+                __version__ if status != 'not_run' else None,
+                guard_artifact[0] if step == 'guard' and guard_artifact else None,
+            ))
+        artifacts = tuple(Artifact(path=item[0], sha256=item[1])
+                          for item in (artifact, guard_artifact) if item)
+        manifest = EvidenceManifest(
+            input_id=state['input_id'], tool='qlik-to-powerbi', tool_version=__version__,
+            records=tuple(records), artifacts=artifacts,
+            limitations=('no_promotion_file_evidence', 'readiness_requires_references',
+                         'guard_observation_return_only', 'checks_may_precede_later_changes',
+                         'qa_may_skip_internal_errors', 'runtime_evidence_not_collected') +
+                        (('conversion_scan_' + state['conversion']['status'],)
+                         if state.get('conversion_enabled') else ()),
+        )
+        readiness = {env.value: evaluate_readiness(manifest, env).to_dict()
+                     for env in GateEnvironment}
+        if state.get('verify_evidence'):
+            root = os.path.abspath(state['output_dir'])
+            state['readiness_verified'] = {
+                env.value: evaluate_readiness_verified(manifest, env, root).to_dict()
+                for env in GateEnvironment
+            }
+        filename = None
+        if not state['dry_run']:
+            filename = 'evidence-' + state['input_id'] + '.json'
+            path = os.path.join(state['output_dir'], filename)
+            try:
+                with open(path, 'x', encoding='utf-8') as stream:
+                    stream.write(manifest.to_json() + '\n')
+            except Exception:
+                # Remove only a file this invocation successfully created.
+                if 'stream' in locals():
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+                raise
+    except BaseException:
+        state.pop('readiness_verified', None)
+        if guard_artifact:
+            try:
+                os.unlink(os.path.join(state['output_dir'], guard_artifact[0]))
+            except OSError:
+                pass
+        if artifact:
+            reason = 'evidence_write_failed'
+            try:
+                os.unlink(os.path.join(state['output_dir'], artifact[0]))
+            except FileNotFoundError:
+                pass
+            except OSError:
+                reason = 'evidence_cleanup_failed'
+            state['conversion'] = {'status': 'error', 'reason': reason, 'artifact': None}
+        raise
+    return manifest, readiness, filename
 
 
 def print_header(text):
@@ -235,7 +466,7 @@ def run_extraction(qlik_file, binary_source=None, binary_source_dirs=None):
         from qlik_export.extraction_orchestrator import ExtractionOrchestrator
 
         # Output JSON files to qlik_export/ directory
-        output_dir = os.path.join(os.path.dirname(__file__), 'qlik_export')
+        output_dir = _intermediate_dir()
         orchestrator = ExtractionOrchestrator(output_dir=output_dir)
         orchestrator.extract(
             qlik_file,
@@ -312,7 +543,7 @@ def run_generation(report_name=None, output_dir=None, calendar_start=None,
             from qlik_export.format_adapter import adapt_qlik_for_generation
             from qlik_export.extraction_orchestrator import ExtractionOrchestrator
 
-            qlik_dir = os.path.join(os.path.dirname(__file__), 'qlik_export')
+            qlik_dir = _intermediate_dir()
             extracted = ExtractionOrchestrator.load_intermediate_json(qlik_dir)
             adapted = adapt_qlik_for_generation(extracted)
 
@@ -333,7 +564,11 @@ def run_generation(report_name=None, output_dir=None, calendar_start=None,
     try:
         from powerbi_import.import_to_powerbi import PowerBIImporter
 
-        importer = PowerBIImporter()
+        state = _evidence_context.get()
+        final_state = _final_check_context.get()
+        importer = (PowerBIImporter(source_dir=_intermediate_dir())
+            if ((state is not None and state.get('intermediate_dir')) or
+                (final_state is not None and final_state.get('intermediate_dir'))) else PowerBIImporter())
         importer.import_all(generate_pbip=True, report_name=report_name, output_dir=output_dir,
                             calendar_start=calendar_start, calendar_end=calendar_end,
                             culture=culture, model_mode=model_mode,
@@ -411,7 +646,7 @@ def run_migration_report(report_name, output_dir=None):
         report = MigrationReport(report_name)
 
         # Load Qlik JSON files from qlik_export/
-        json_dir = os.path.join(os.path.dirname(__file__), 'qlik_export')
+        json_dir = _intermediate_dir()
         _load = lambda fname: _load_json(os.path.join(json_dir, fname))
 
         datasources = _load('datasources.json')
@@ -577,7 +812,7 @@ def export_embedded_images(report_name, output_dir=None):
     if not os.path.isdir(project_dir):
         return None
 
-    qlik_dir = os.path.join(os.path.dirname(__file__), 'qlik_export')
+    qlik_dir = _intermediate_dir()
     sources = {
         'visualizations': _load_json(os.path.join(qlik_dir, 'visualizations.json')),
         'sheets': _load_json(os.path.join(qlik_dir, 'sheets.json')),
@@ -672,7 +907,7 @@ def export_security_csv(report_name, output_dir=None):
     if not os.path.isdir(project_dir):
         return None
 
-    qlik_dir = os.path.join(os.path.dirname(__file__), 'qlik_export')
+    qlik_dir = _intermediate_dir()
     security_rows = []
 
     try:
@@ -941,11 +1176,75 @@ def _evaluate_quality_gate(
 
 # ── Batch migration ─────────────────────────────────────────────────
 
+def _validation_exception(exc):
+    try:
+        from powerbi_import.openability import ValidatorUnavailableError
+        if isinstance(exc, ValidatorUnavailableError):
+            return str(exc)
+    except Exception:
+        pass
+    return f'validation_error: {type(exc).__name__}'
+
+
+def _batch_openability(project_dir, ensure_open=True, verify_open=False,
+                       autoheal=False, iterations=3, strict=False, rewrite_policy='balanced'):
+    """Run explicitly required checks; failures must not be overridden by a gate."""
+    try:
+        if ensure_open:
+            from powerbi_import.openability_guard import ensure_openable
+            _observe_evidence('guard', 'error', 'guard_error')
+            result = ensure_openable(project_dir, max_autoheal_iterations=max(1, int(iterations or 3)),
+                                     strict_mode=bool(strict), rewrite_policy=rewrite_policy or 'balanced')
+            if isinstance(result.get('openable'), bool):
+                _observe_evidence('guard', 'passed' if result['openable'] else 'failed',
+                                  'guard_returned_openable' if result['openable'] else 'guard_returned_blocked')
+            elif _evidence_context.get() is not None:
+                return False, {'stage': 'guard', 'error': 'guard_inconclusive'}
+            safety = result.get('safety_fallback') or {}
+            if safety.get('measure_fixes') or safety.get('partition_fixes'):
+                logger.warning("Openability safety fallback replaced %s measure(s) with BLANK() "
+                               "and %s partition(s) with empty tables; equivalence is not guaranteed",
+                               safety.get('measure_fixes', 0), safety.get('partition_fixes', 0))
+            if not result.get('openable'):
+                return False, {'stage': 'guard', 'result': result}
+        if verify_open:
+            from powerbi_import.openability import check_openability
+            report = check_openability(project_dir)
+            if not report.openable:
+                return False, {'stage': 'preflight', 'result': report.to_dict()}
+        if autoheal:
+            from powerbi_import.autoheal import AutoHealer
+            from powerbi_import.openability import check_openability
+            healed = AutoHealer(max_iterations=max(1, int(iterations or 3)),
+                                rewrite_policy=rewrite_policy or 'balanced').heal_project(project_dir)
+            if not healed.clean:
+                return False, {'stage': 'autoheal', 'result': healed.to_dict()}
+            report = check_openability(project_dir)
+            if not report.openable:
+                return False, {'stage': 'post_autoheal', 'result': report.to_dict()}
+        return True, None
+    except Exception as exc:
+        return False, {'stage': 'validation', 'error': _validation_exception(exc)}
+
+
+def _validation_failure(stage, json_mode, input_file, detail):
+    logger.error("%s failed: %s", stage, detail)
+    if json_mode:
+        print(json.dumps({'status': 'error', 'input': input_file,
+                          'message': f'{stage} failed', 'validation': detail},
+                         indent=2, ensure_ascii=False))
+    else:
+        print(f"  ✗ {stage} failed: {detail}")
+    return ExitCode.VALIDATION_FAILED
+
+
 def run_batch_migration(batch_dir, output_dir=None, skip_extraction=False,
                         calendar_start=None, calendar_end=None, culture=None,
                         workers=None, gate=None, force_deployment=False,
                         recursive=False, binary_source=None,
-                        binary_source_dirs=None):
+                        binary_source_dirs=None, ensure_open=True, verify_open=False,
+                        autoheal=False, autoheal_iterations=3, ensure_open_strict=False,
+                        rewrite_policy='balanced', dry_run=False):
     """Batch migrate all .qvf/.json/.qvw files in a directory.
 
     Args:
@@ -961,6 +1260,21 @@ def run_batch_migration(batch_dir, output_dir=None, skip_extraction=False,
     if not os.path.isdir(batch_dir):
         print(f"Error: Batch directory not found: {batch_dir}")
         return ExitCode.GENERAL_ERROR
+
+    state = _evidence_context.get()
+    batch_final = _final_check_context.get()
+    if (state is not None and state.get('kind') == 'batch') or batch_final is not None:
+        candidates = [p for pattern in ('*.json', '*.qvf', '*.qvw')
+                      for p in glob.glob(os.path.join(batch_dir, pattern)) if os.path.isfile(p)]
+        stems = [os.path.splitext(os.path.basename(p))[0].casefold() for p in candidates]
+        if len(stems) != len(set(stems)):
+            print('Error: Duplicate batch input names are not supported with ' +
+                  ('final project check' if batch_final is not None else 'evidence'))
+            if state is not None:
+                state['error'] = 'duplicate_batch_input'
+            if batch_final is not None:
+                batch_final['error'] = 'duplicate_batch_input'
+            return ExitCode.GENERAL_ERROR
 
     # Find all Qlik files with stem-level deduplication
     qlik_files = _collect_batch_inputs(batch_dir, recursive=recursive)
@@ -980,9 +1294,12 @@ def run_batch_migration(batch_dir, output_dir=None, skip_extraction=False,
 
     batch_start = datetime.now()
     batch_results = {}
-    stats_lock = threading.Lock()
+    batch_evidence = _evidence_context.get()
+    if not (batch_evidence and batch_evidence.get('kind') == 'batch'):
+        batch_evidence = None
+    stats_lock = _batch_evidence_lock if batch_evidence is not None or batch_final is not None else threading.Lock()
 
-    def _migrate_one(qlik_file, index, total):
+    def _migrate_one_locked(qlik_file, index, total):
         """Migrate a single Qlik file. Returns (basename, result_dict)."""
         basename = os.path.splitext(os.path.basename(qlik_file))[0]
         print(f"\n{'=' * 80}")
@@ -1003,6 +1320,11 @@ def run_batch_migration(batch_dir, output_dir=None, skip_extraction=False,
                 return basename, {'success': False, 'error': 'qvw_requires_conversion'}
             qlik_file = resolved_file
 
+            if (batch_evidence or batch_final is not None) and not dry_run:
+                project_base = output_dir or os.path.join('artifacts', 'powerbi_projects', 'migrated')
+                if os.path.lexists(os.path.join(project_base, basename)):
+                    return basename, {'success': False, 'error': 'project_already_exists'}
+
             # Step 1: Extract
             if not skip_extraction:
                 file_results['extraction'] = run_extraction(
@@ -1010,13 +1332,21 @@ def run_batch_migration(batch_dir, output_dir=None, skip_extraction=False,
                     binary_source=binary_source,
                     binary_source_dirs=binary_source_dirs,
                 )
-                if not file_results['extraction']:
+                if (file_results['extraction'] is not True if batch_evidence or batch_final is not None
+                        else not file_results['extraction']):
                     logger.warning(f"Extraction failed for {basename}, skipping")
                     return basename, {'success': False, 'error': 'extraction'}
             else:
                 file_results['extraction'] = True
 
+            if batch_evidence and not skip_extraction:
+                _scan_conversion_diagnostics()
+
+            if dry_run:
+                return basename, {'success': True, 'stats': _stats.to_dict(), 'dry_run': True}
+
             # Step 2: Generate
+            _observe_evidence('generation', 'error', 'generation_interrupted')
             file_results['generation'] = run_generation(
                 report_name=basename,
                 output_dir=output_dir,
@@ -1024,6 +1354,20 @@ def run_batch_migration(batch_dir, output_dir=None, skip_extraction=False,
                 calendar_end=calendar_end,
                 culture=culture,
             )
+            _observe_evidence('generation', 'passed' if file_results['generation'] is True else 'failed',
+                              'generation_returned_success' if file_results['generation'] is True else 'generation_unsuccessful')
+            if (batch_evidence or batch_final is not None) and file_results['generation'] is not True:
+                return basename, {'success': False, 'error': 'generation'}
+
+            if file_results['generation']:
+                project_base = output_dir or os.path.join('artifacts', 'powerbi_projects', 'migrated')
+                ok, diagnostic = _batch_openability(
+                    os.path.join(project_base, basename), ensure_open, verify_open, autoheal,
+                    autoheal_iterations, ensure_open_strict, rewrite_policy,
+                )
+                if not ok:
+                    logger.error("Openability validation failed for %s: %s", basename, diagnostic)
+                    return basename, {'success': False, 'error': 'validation', 'validation': diagnostic}
 
             # Step 3: Migration report
             report_summary = None
@@ -1062,13 +1406,84 @@ def run_batch_migration(batch_dir, output_dir=None, skip_extraction=False,
                 )
                 gate_ok = gate_result.get('passed', False) or force_deployment
 
-            all_ok = all(v for v in file_results.values() if v is not None) and gate_ok
+            final_result = None
+            if batch_final is not None:
+                project_base = output_dir or os.path.join('artifacts', 'powerbi_projects', 'migrated')
+                final_result = _run_final_project_check(os.path.join(project_base, basename))
+                local_final = _final_check_context.get()
+                if local_final is not None:
+                    local_final['result'] = final_result
+            all_ok = (all(v for v in file_results.values() if v is not None) and gate_ok and
+                      (final_result is None or final_result['status'] == 'passed'))
             return basename, {
                 'success': all_ok,
                 'stats': _stats.to_dict(),
                 'fidelity': report_summary.get('fidelity_score') if report_summary else None,
                 'quality_gate': gate_result,
             }
+
+    def _migrate_one_core(qlik_file, index, total):
+        if batch_evidence is None:
+            return _migrate_one_locked(qlik_file, index, total)
+        basename = os.path.splitext(os.path.basename(qlik_file))[0]
+        state = {'input_id': uuid.uuid4().hex,
+                 'output_dir': output_dir or os.path.join('artifacts', 'powerbi_projects', 'migrated'),
+                 'dry_run': dry_run, 'observations': {},
+                 'verify_evidence': batch_evidence.get('verify_evidence', False)}
+        if batch_evidence.get('conversion_enabled'):
+            state['conversion_enabled'] = True
+            state['conversion'] = {'status': 'not_run', 'reason': 'dry_run' if dry_run else 'extraction_not_completed', 'artifact': None}
+        token = _evidence_context.set(state)
+
+        def finish_result(result):
+            try:
+                manifest, readiness, filename = _finish_evidence(state)
+                result.update(evidence_manifest=filename, evidence=manifest.to_dict(), readiness=readiness)
+                if state.get('verify_evidence'):
+                    result['readiness_verified'] = state['readiness_verified']
+            except Exception:
+                result.update(success=False, evidence_manifest=None, evidence_error='manifest_write_failed')
+            if state.get('conversion_enabled'):
+                result['conversion_diagnostics'] = state['conversion']
+
+        try:
+            finalized = False
+            name, result = basename, {'success': False, 'error': 'migration_error'}
+            try:
+                with tempfile.TemporaryDirectory(prefix='qlik-evidence-') as intermediate:
+                    state['intermediate_dir'] = intermediate
+                    try:
+                        name, result = _migrate_one_locked(qlik_file, index, total)
+                    except Exception:
+                        pass
+                    finish_result(result)
+                    finalized = True
+            except Exception:
+                result.update(success=False, error='intermediate_directory_error')
+            if not finalized:
+                finish_result(result)
+            return name, result
+        finally:
+            _evidence_context.reset(token)
+
+    def _migrate_one(qlik_file, index, total):
+        if batch_final is None:
+            return _migrate_one_core(qlik_file, index, total)
+        local: dict = {'result': _final_check_unrun('dry_run' if dry_run else 'prerequisite_not_met')}
+        token = _final_check_context.set(local)
+        basename = os.path.splitext(os.path.basename(qlik_file))[0]
+        try:
+            with tempfile.TemporaryDirectory(prefix='qlik-final-check-') as intermediate:
+                local['intermediate_dir'] = intermediate
+                name, result = _migrate_one_core(qlik_file, index, total)
+        except Exception:
+            name, result = basename, {'success': False, 'error': 'migration_error'}
+        finally:
+            _final_check_context.reset(token)
+        result['final_project_check'] = local['result']
+        if local['result']['status'] != 'passed':
+            result['success'] = False
+        return name, result
 
     total = len(qlik_files)
     if workers and workers > 1:
@@ -1112,6 +1527,10 @@ def run_batch_migration(batch_dir, output_dir=None, skip_extraction=False,
         fid_str = f"  (fidelity: {fidelity}%)" if fidelity is not None else ""
         print(f"  {status} {name}{fid_str}")
 
+    if batch_evidence is not None:
+        batch_evidence['results'] = batch_results
+    if batch_final is not None:
+        batch_final['results'] = batch_results
     return ExitCode.SUCCESS if failed == 0 else ExitCode.BATCH_PARTIAL_FAIL
 
 
@@ -1274,6 +1693,10 @@ def _run_batch_config(args):
         else:
             file_results['extraction'] = True
 
+        if getattr(args, 'dry_run', False):
+            results[basename] = {'success': True, 'stats': _stats.to_dict(), 'dry_run': True}
+            continue
+
         file_results['generation'] = run_generation(
             report_name=basename,
             output_dir=out_dir,
@@ -1282,6 +1705,19 @@ def _run_batch_config(args):
             culture=culture,
             paginated=paginated,
         )
+
+        if file_results['generation']:
+            project_base = out_dir or os.path.join('artifacts', 'powerbi_projects', 'migrated')
+            ok, diagnostic = _batch_openability(
+                os.path.join(project_base, basename), getattr(args, 'ensure_open', True),
+                getattr(args, 'verify_open', False), getattr(args, 'autoheal', False),
+                getattr(args, 'autoheal_iterations', 3), getattr(args, 'ensure_open_strict', False),
+                getattr(args, 'rewrite_policy', 'balanced'),
+            )
+            if not ok:
+                logger.error("Openability validation failed for %s: %s", basename, diagnostic)
+                results[basename] = {'success': False, 'error': 'validation', 'validation': diagnostic}
+                continue
 
         report_summary = None
         sec_info = None
@@ -1511,6 +1947,10 @@ def _run_migration_manifest(args):
         else:
             file_results['extraction'] = True
 
+        if getattr(args, 'dry_run', False):
+            results[basename] = {'success': True, 'stats': _stats.to_dict(), 'dry_run': True}
+            continue
+
         file_results['generation'] = run_generation(
             report_name=basename,
             output_dir=out_dir,
@@ -1523,6 +1963,19 @@ def _run_migration_manifest(args):
             sample_data=sample_data,
             bridge_tables=bridge_tables,
         )
+
+        if file_results['generation']:
+            project_base = out_dir or os.path.join('artifacts', 'powerbi_projects', 'migrated')
+            ok, diagnostic = _batch_openability(
+                os.path.join(project_base, basename), getattr(args, 'ensure_open', True),
+                getattr(args, 'verify_open', False), getattr(args, 'autoheal', False),
+                getattr(args, 'autoheal_iterations', 3), getattr(args, 'ensure_open_strict', False),
+                getattr(args, 'rewrite_policy', 'balanced'),
+            )
+            if not ok:
+                logger.error("Openability validation failed for %s: %s", basename, diagnostic)
+                results[basename] = {'success': False, 'error': 'validation', 'validation': diagnostic}
+                continue
 
         report_summary = None
         sec_info = None
@@ -1624,7 +2077,27 @@ def _apply_argument_simplification(args):
 
     return args
 
-def main():
+
+def _validate_single_conversion_options(parser):
+    supported = {'qlik_file', 'source', 'src', 'output_dir', 'out',
+                 'evidence_manifest', 'evidence_verify', 'conversion_diagnostics', 'final_project_check', 'json', 'dry_run',
+                 'calendar_start', 'calendar_end', 'culture', 'binary_source',
+                 'binary_source_dir', 'gate', 'ensure_open', 'verify_open',
+                 'autoheal', 'autoheal_iterations', 'ensure_open_strict',
+                 'rewrite_policy', 'validate', 'post_check', 'verbose', 'quiet', 'log_file'}
+    for arg in sys.argv[1:]:
+        option = arg.split('=', 1)[0]
+        if not option.startswith('-'):
+            continue
+        action = parser._option_string_actions.get(option)
+        if action is None and option.startswith('--'):
+            matches = {a for flag, a in parser._option_string_actions.items() if flag.startswith(option)}
+            action = next(iter(matches)) if len(matches) == 1 else None
+        if action is not None and action.dest not in supported:
+            parser.error(f'--conversion-diagnostics does not support {option} in single-file mode')
+
+
+def _main():
     """Main entry point."""
 
     parser = argparse.ArgumentParser(
@@ -1737,6 +2210,26 @@ def main():
         '--dry-run',
         action='store_true',
         help='Preview migration without writing any files (extraction + analysis only)'
+    )
+
+    parser.add_argument(
+        '--evidence-manifest', action='store_true',
+        help='Record observed migration outcomes and conservative readiness (opt-in)'
+    )
+
+    parser.add_argument(
+        '--evidence-verify', action='store_true',
+        help='Also report local evidence-integrity readiness (requires --evidence-manifest)'
+    )
+
+    parser.add_argument(
+        '--conversion-diagnostics', action='store_true',
+        help='Persist partial lexical conversion diagnostics with --evidence-manifest'
+    )
+
+    parser.add_argument(
+        '--final-project-check', action='store_true',
+        help='Run a fail-closed, read-only final PBIP check (not Desktop or promotion evidence)'
     )
 
     parser.add_argument(
@@ -2004,7 +2497,7 @@ def main():
     parser.add_argument(
         '--verify-open',
         action='store_true',
-        default=True,
+        default=None,
         help='Run Desktop openability preflight (enabled automatically)'
     )
 
@@ -2558,6 +3051,19 @@ def main():
 
     args = parser.parse_args()
 
+    if args.final_project_check and (args.wizard or args.config):
+        parser.error('--final-project-check does not support --wizard or --config')
+
+    if args.evidence_verify and not args.evidence_manifest:
+        parser.error('--evidence-verify requires --evidence-manifest')
+    if args.conversion_diagnostics and not args.evidence_manifest:
+        parser.error('--conversion-diagnostics requires --evidence-manifest')
+    if args.conversion_diagnostics and args.skip_extraction:
+        parser.error('--conversion-diagnostics requires a fresh extraction; --skip-extraction is unsupported')
+
+    if args.evidence_manifest and args.wizard:
+        parser.error('--evidence-manifest supports single-file migration only')
+
     # Load configuration file if specified (CLI args take precedence)
     if args.config:
         try:
@@ -2597,6 +3103,107 @@ def main():
 
     # Route the single migrate.py input to file or folder execution.
     args = _apply_argument_simplification(args)
+    if args.final_project_check:
+        common = {'qlik_file', 'source', 'output_dir', 'out', 'final_project_check',
+                  'evidence_manifest', 'evidence_verify', 'conversion_diagnostics', 'json',
+                  'dry_run', 'calendar_start', 'calendar_end', 'culture', 'binary_source',
+                  'binary_source_dir', 'gate', 'ensure_open', 'verify_open', 'autoheal',
+                  'autoheal_iterations', 'ensure_open_strict', 'rewrite_policy', 'verbose', 'quiet'}
+        single = {'src', 'validate', 'post_check', 'no_compare', 'compare', 'optimize_dax',
+                  'time_intelligence', 'qa', 'self_heal_v3', 'repair_strategies',
+                  'schema_validate', 'connection_map', 'manifest', 'preflight'}
+        batch = {'batch', 'workers', 'parallel'}
+        if not (args.qlik_file or args.batch) or (args.qlik_file and args.batch):
+            parser.error('--final-project-check requires exactly one file or directory')
+        allowed = common | (batch if args.batch else single)
+        for arg in sys.argv[1:]:
+            option = arg.split('=', 1)[0]
+            if not option.startswith('-'):
+                continue
+            action = parser._option_string_actions.get(option)
+            if action is None and option.startswith('--'):
+                matches = {a for flag, a in parser._option_string_actions.items() if flag.startswith(option)}
+                action = next(iter(matches)) if len(matches) == 1 else None
+            if action is not None and action.dest not in allowed:
+                parser.error(f'--final-project-check does not support {option}')
+        final_state = _final_check_context.get()
+        if final_state is None:
+            final_state = {}
+            _final_check_context.set(final_state)
+        final_state['result'] = _final_check_unrun('dry_run' if args.dry_run else 'prerequisite_not_met')
+        if args.batch:
+            final_state['kind'] = 'batch'
+            final_state['results'] = {}
+            batch_dir = os.path.normcase(os.path.realpath(os.path.abspath(args.batch)))
+            out_dir = os.path.normcase(os.path.realpath(os.path.abspath(
+                args.output_dir or os.path.join('artifacts', 'powerbi_projects', 'migrated'))))
+            try:
+                nested_output = os.path.commonpath((batch_dir, out_dir)) == batch_dir
+            except ValueError:
+                nested_output = False
+            if nested_output:
+                parser.error('batch --final-project-check requires output outside the input directory')
+        else:
+            final_state['temp_directory'] = tempfile.TemporaryDirectory(prefix='qlik-final-check-')
+            final_state['intermediate_dir'] = final_state['temp_directory'].name
+    if args.conversion_diagnostics and args.dry_run and args.log_file:
+        parser.error('--conversion-diagnostics --dry-run does not support --log-file')
+    if args.evidence_manifest:
+        unsupported = ('batch_config', 'migration_manifest', 'web_ui',
+                       'shared_model', 'merge', 'assess_server', 'global_assess',
+                       'check_drift', 'server_url', 'assess', 'deploy', 'validate_data')
+        if any(getattr(args, name, None) for name in unsupported) or not (args.qlik_file or args.batch):
+            parser.error('--evidence-manifest supports single-file or directory batch migration only')
+        if args.batch:
+            if args.qlik_file or args.skip_extraction or args.batch_recursive or args.force_deployment:
+                parser.error('batch --evidence-manifest rejects file+batch, --skip-extraction, --batch-recursive and --force-deployment')
+            supported = {'batch', 'source', 'output_dir', 'out', 'evidence_manifest', 'final_project_check', 'json',
+                         'conversion_diagnostics', 'evidence_verify',
+                         'dry_run', 'workers', 'parallel', 'calendar_start', 'calendar_end',
+                         'culture', 'binary_source', 'binary_source_dir', 'gate', 'ensure_open',
+                         'verify_open', 'autoheal', 'autoheal_iterations', 'ensure_open_strict',
+                         'rewrite_policy', 'verbose', 'quiet', 'log_file'}
+            for arg in sys.argv[1:]:
+                option = arg.split('=', 1)[0]
+                if not option.startswith('-'):
+                    continue
+                action = parser._option_string_actions.get(option)
+                if action is None and option.startswith('--'):
+                    matches = {a for flag, a in parser._option_string_actions.items()
+                               if flag.startswith(option)}
+                    action = next(iter(matches)) if len(matches) == 1 else None
+                if action is not None and action.dest not in supported:
+                    parser.error(f'batch --evidence-manifest does not support {option}')
+            batch_dir = os.path.realpath(os.path.abspath(args.batch))
+            output_dir = os.path.realpath(os.path.abspath(args.output_dir or os.path.join('artifacts', 'powerbi_projects', 'migrated')))
+            try:
+                nested_output = os.path.commonpath((batch_dir, output_dir)) == batch_dir
+            except ValueError:
+                nested_output = False
+            if nested_output:
+                parser.error('batch --evidence-manifest requires output outside the input directory')
+            _evidence_context.set({'kind': 'batch', 'results': {},
+                                   'conversion_enabled': args.conversion_diagnostics,
+                                   'verify_evidence': args.evidence_verify})
+        else:
+            if args.conversion_diagnostics:
+                _validate_single_conversion_options(parser)
+            state = {
+                'input_id': uuid.uuid4().hex,
+                'output_dir': args.output_dir or os.path.join('artifacts', 'powerbi_projects', 'migrated'),
+                'dry_run': args.dry_run,
+                'observations': {},
+                'verify_evidence': args.evidence_verify,
+            }
+            if args.conversion_diagnostics:
+                state['conversion_enabled'] = True
+                state['conversion'] = {'status': 'not_run', 'reason': 'dry_run' if args.dry_run else 'extraction_not_completed', 'artifact': None}
+            _evidence_context.set(state)
+            if args.conversion_diagnostics:
+                state['temp_directory'] = tempfile.TemporaryDirectory(prefix='qlik-evidence-')
+                state['intermediate_dir'] = state['temp_directory'].name
+    if getattr(args, 'verify_open', None) is None:
+        args.verify_open = bool(getattr(args, 'ensure_open', True))
 
     # Setup structured logging
     json_mode = getattr(args, 'json', False)
@@ -2910,6 +3517,13 @@ def main():
             recursive=getattr(args, 'batch_recursive', False),
             binary_source=getattr(args, 'binary_source', None),
             binary_source_dirs=getattr(args, 'binary_source_dir', None),
+            ensure_open=getattr(args, 'ensure_open', True),
+            verify_open=getattr(args, 'verify_open', False),
+            autoheal=getattr(args, 'autoheal', False),
+            autoheal_iterations=getattr(args, 'autoheal_iterations', 3),
+            ensure_open_strict=getattr(args, 'ensure_open_strict', False),
+            rewrite_policy=getattr(args, 'rewrite_policy', 'balanced'),
+            dry_run=getattr(args, 'dry_run', False),
         )
 
     # ── Qlik Server direct extraction mode ──────────────────────
@@ -3006,6 +3620,22 @@ def main():
     if unresolved_qvw:
         return ExitCode.FILE_NOT_FOUND
 
+    state = _evidence_context.get()
+    final_state = _final_check_context.get()
+    if final_state is not None and not args.dry_run:
+        project_name = os.path.splitext(os.path.basename(args.qlik_file))[0]
+        output_base = args.output_dir or os.path.join('artifacts', 'powerbi_projects', 'migrated')
+        if os.path.lexists(os.path.join(output_base, project_name)):
+            final_state['result'] = _final_check_unrun('project_already_exists')
+            print('Error: Final project check requires a fresh output project.')
+            return ExitCode.GENERAL_ERROR
+    if state and state.get('conversion_enabled') and not args.dry_run:
+        project_name = os.path.splitext(os.path.basename(args.qlik_file))[0]
+        if os.path.lexists(os.path.join(state['output_dir'], project_name)):
+            print('Error: Project already exists; conversion diagnostics require a fresh output.')
+            state['conversion']['reason'] = 'project_already_exists'
+            return ExitCode.GENERAL_ERROR
+
     if not json_mode:
         print_header("QLIK TO POWER BI MIGRATION")
         print(f"Source file: {args.qlik_file}")
@@ -3089,11 +3719,12 @@ def main():
             binary_source=getattr(args, 'binary_source', None),
             binary_source_dirs=getattr(args, 'binary_source_dir', None),
         )
-        if not results['extraction']:
+        if not results['extraction'] or (state and state.get('conversion_enabled') and results['extraction'] is not True):
             progress.fail("Extraction failed")
             if not json_mode:
                 print("\nMigration aborted due to extraction failure")
             return ExitCode.EXTRACTION_FAILED
+        _scan_conversion_diagnostics()
         progress.complete(f"{_stats.datasources} datasources, {_stats.visualizations} visuals")
     else:
         progress.skip("Extraction", "Using existing intermediate JSON")
@@ -3166,6 +3797,7 @@ def main():
         plugin_manager.call_hook('pre_generation', converted_objects={})
 
         progress.start("Generating Power BI project")
+        _observe_evidence('generation', 'error', 'generation_interrupted')
         results['generation'] = run_generation(
             report_name=source_basename,
             output_dir=args.output_dir,
@@ -3178,6 +3810,8 @@ def main():
             sample_data=getattr(args, 'sample_data', None),
             bridge_tables=getattr(args, 'bridge_tables', 'none'),
         )
+        _observe_evidence('generation', 'passed' if results['generation'] is True else 'failed',
+                          'generation_returned_success' if results['generation'] is True else 'generation_unsuccessful')
         if results['generation']:
             progress.complete(f"{_stats.pages_generated} pages, {_stats.visuals_generated} visuals")
         else:
@@ -3307,7 +3941,7 @@ def main():
             from powerbi_import.lineage_map import build_lineage_map
             from qlik_export.extraction_orchestrator import ExtractionOrchestrator
 
-            qlik_dir = os.path.join(os.path.dirname(__file__), 'qlik_export')
+            qlik_dir = _intermediate_dir()
             qlik_data = ExtractionOrchestrator.load_intermediate_json(qlik_dir)
             calc_map = _build_lineage_calc_map(source_basename, args.output_dir)
             lineage = build_lineage_map(source_basename, qlik_data, calc_map)
@@ -3472,7 +4106,7 @@ def main():
             from powerbi_import.comparison_report import generate_comparison_report
             out_base = args.output_dir or os.path.join('artifacts', 'powerbi_projects', 'migrated')
             project_dir = os.path.join(out_base, source_basename)
-            extract_dir = os.path.join(os.path.dirname(__file__), 'qlik_export')
+            extract_dir = _intermediate_dir()
             comp_path = generate_comparison_report(
                 extract_dir,
                 project_dir,
@@ -3512,12 +4146,20 @@ def main():
 
     # Step 4: Post-generation validation (optional)
     if getattr(args, 'validate', False) and results.get('generation') and not args.dry_run:
+        _observe_evidence('static_validation', 'error', 'validation_error')
         try:
             from powerbi_import.validator import ArtifactValidator
             out_base = args.output_dir or os.path.join('artifacts', 'powerbi_projects', 'migrated')
             project_dir = os.path.join(out_base, source_basename)
             print_step(3, 3, "POST-GENERATION VALIDATION")
             vresult = ArtifactValidator.validate_project(project_dir)
+            if vresult.get('valid') is False:
+                _observe_evidence('static_validation', 'failed', 'validation_returned_invalid')
+            elif (vresult.get('valid') is True and type(vresult.get('files_checked')) is int
+                  and vresult['files_checked'] > 0):
+                _observe_evidence('static_validation', 'passed', 'validation_returned_valid')
+            else:
+                _observe_evidence('static_validation', 'error', 'validation_inconclusive')
             results['validation'] = vresult.get('valid', False)
             if vresult.get('errors'):
                 for err in vresult['errors']:
@@ -3582,7 +4224,7 @@ def main():
 
     # Step 5: Migration report
     report_summary = None
-    if results.get('generation'):
+    if results.get('generation') and not (args.dry_run and (_evidence_context.get() is not None or _final_check_context.get() is not None)):
         report_summary = run_migration_report(
             report_name=source_basename,
             output_dir=args.output_dir,
@@ -3590,6 +4232,7 @@ def main():
 
     # ── Always-on Desktop openability guard (can be disabled) ──
     if getattr(args, 'ensure_open', True) and results.get('generation') and not args.dry_run:
+        _observe_evidence('guard', 'error', 'guard_error')
         try:
             from powerbi_import.openability_guard import ensure_openable
             out_base = args.output_dir or os.path.join('artifacts', 'powerbi_projects', 'migrated')
@@ -3600,8 +4243,20 @@ def main():
                 strict_mode=bool(getattr(args, 'ensure_open_strict', False)),
                 rewrite_policy=str(getattr(args, 'rewrite_policy', 'balanced') or 'balanced'),
             )
+            if isinstance(guard_result.get('openable'), bool):
+                _observe_evidence('guard', 'passed' if guard_result['openable'] else 'failed',
+                                  'guard_returned_openable' if guard_result['openable'] else 'guard_returned_blocked')
             results['ensure_open_result'] = guard_result
             results['ensure_open'] = bool(guard_result.get('openable'))
+            safety = guard_result.get('safety_fallback') or {}
+            if safety.get('measure_fixes') or safety.get('partition_fixes'):
+                logger.warning("Openability safety fallback replaced %s measure(s) with BLANK() "
+                               "and %s partition(s) with empty tables; equivalence is not guaranteed",
+                               safety.get('measure_fixes', 0), safety.get('partition_fixes', 0))
+                if not json_mode:
+                    print(f"    ⚠ Safety fallback: {safety.get('measure_fixes', 0)} measure(s) replaced by BLANK(), "
+                          f"{safety.get('partition_fixes', 0)} partition(s) replaced by empty tables; "
+                          "semantic equivalence is not guaranteed")
 
             if not json_mode:
                 state = 'PASS' if guard_result.get('openable') else 'FAIL'
@@ -3631,7 +4286,8 @@ def main():
                     }, indent=2, ensure_ascii=False))
                 return ExitCode.GENERATION_FAILED
         except Exception as exc:
-            logger.debug("Openability guard skipped: %s", exc)
+            return _validation_failure('Openability guard', json_mode, args.qlik_file,
+                                       _validation_exception(exc))
 
     # Step 5b: Environment quality gate checks (optional)
     gate_result = None
@@ -3698,11 +4354,23 @@ def main():
     # ── QA pipeline (validate → auto-fix → governance → report) ───
     qa_result = None
     if getattr(args, 'qa', False) and results.get('generation') and not args.dry_run:
+        _observe_evidence('qa', 'error', 'qa_error')
         try:
             from powerbi_import.qa_pipeline import run_qa_pipeline
             out_base = args.output_dir or os.path.join('artifacts', 'powerbi_projects', 'migrated')
             project_dir = os.path.join(out_base, source_basename)
             qa_result = run_qa_pipeline(project_dir, out_base, verbose=args.verbose)
+            if _evidence_context.get() is not None:
+                steps = qa_result.get('steps', {})
+                statuses = [steps.get(name, {}).get('status') for name in
+                            ('validation', 'autofix', 'governance', 'comparison')]
+                if 'fail' in statuses:
+                    _observe_evidence('qa', 'failed', 'qa_step_failed')
+                elif (all(status == 'pass' for status in statuses)
+                      and steps['validation'].get('files_checked', 0) > 0):
+                    _observe_evidence('qa', 'passed', 'qa_steps_returned_pass')
+                else:
+                    _observe_evidence('qa', 'error', 'qa_inconclusive')
             if not json_mode:
                 fixes = qa_result.get('auto_fixes', 0)
                 findings = qa_result.get('governance_findings', 0)
@@ -3754,8 +4422,12 @@ def main():
                     print(f"    ✗ {issue}")
                 for warning in open_report.warnings[:3]:
                     print(f"    ⚠ {warning}")
+            if not open_report.openable:
+                return _validation_failure('Openability preflight', json_mode, args.qlik_file,
+                                           open_report.to_dict())
         except Exception as exc:
-            logger.debug("Openability preflight skipped: %s", exc)
+            return _validation_failure('Openability preflight', json_mode, args.qlik_file,
+                                       _validation_exception(exc))
 
     # ── Closed-loop autoheal (optional) ──────────────────────
     if getattr(args, 'autoheal', False) and results.get('generation') and not args.dry_run:
@@ -3772,6 +4444,9 @@ def main():
             autoheal_report = healer.heal_project(project_dir)
 
             results['autoheal'] = autoheal_report.to_dict()
+            if not autoheal_report.clean:
+                return _validation_failure('Autoheal', json_mode, args.qlik_file,
+                                           autoheal_report.to_dict())
             post_open = check_openability(project_dir)
             results['openability_after_autoheal'] = post_open.to_dict()
 
@@ -3785,8 +4460,12 @@ def main():
                     f"  ✓ Openability after autoheal: {state} "
                     f"({len(post_open.blocking_issues)} blocking, {len(post_open.warnings)} warnings)"
                 )
+            if not post_open.openable:
+                return _validation_failure('Openability after autoheal', json_mode, args.qlik_file,
+                                           post_open.to_dict())
         except Exception as exc:
-            logger.debug("Autoheal skipped: %s", exc)
+            return _validation_failure('Autoheal', json_mode, args.qlik_file,
+                                       _validation_exception(exc))
 
     # ── v12: Repair strategies ────────────────────────────────
     if getattr(args, 'repair_strategies', False) and results.get('generation') and not args.dry_run:
@@ -4173,9 +4852,18 @@ def main():
         except Exception as exc:
             logger.debug("Manifest generation skipped: %s", exc)
 
+    # All supported project writers, including connection rewriting and manifest,
+    # have finished. The result is independent of evidence/readiness and gates.
+    final_state = _final_check_context.get()
+    if final_state is not None and results.get('generation') is True and not args.dry_run:
+        out_base = args.output_dir or os.path.join('artifacts', 'powerbi_projects', 'migrated')
+        final_state['result'] = _run_final_project_check(os.path.join(out_base, source_basename))
+
     # ── Final summary ────────────────────────────────────────
     duration = datetime.now() - start_time
     all_success = all(v for v in results.values() if v is not None)
+    if final_state is not None:
+        all_success = all_success and final_state['result']['status'] == 'passed'
 
     # ── JSON output mode ──────────────────────────────────────
     if json_mode:
@@ -4201,6 +4889,9 @@ def main():
             json_result["post_check"] = results['post_check']
         if results.get('ensure_open_result') is not None:
             json_result["ensure_open"] = results['ensure_open_result']
+        if final_state is not None:
+            json_result['final_project_check'] = final_state['result']
+            final_state['payload'] = json_result
         print(json.dumps(json_result, indent=2, ensure_ascii=False))
 
         # Finalize telemetry
@@ -4217,9 +4908,11 @@ def main():
             except Exception:
                 pass
 
-        return ExitCode.SUCCESS if all_success else ExitCode.GENERAL_ERROR
+        return (ExitCode.SUCCESS if all_success else
+            ExitCode.VALIDATION_FAILED if final_state is not None and final_state['result']['status'] != 'passed'
+            else ExitCode.GENERAL_ERROR)
 
-    # ── Human-readable summary ────────────────────────────────
+        # ── Human-readable summary ────────────────────────────────
     print_header("MIGRATION SUMMARY")
 
     # Step results
@@ -4306,6 +4999,8 @@ def main():
     print(f"\n  Duration: {duration.total_seconds():.1f}s")
 
     all_success = all(v for v in results.values() if v is not None)
+    if final_state is not None:
+        all_success = all_success and final_state['result']['status'] == 'passed'
 
     if all_success:
         if _stats.pbip_path:
@@ -4337,7 +5032,151 @@ def main():
         except Exception:
             pass
 
-    return ExitCode.SUCCESS if all_success else ExitCode.GENERAL_ERROR
+    return (ExitCode.SUCCESS if all_success else
+            ExitCode.VALIDATION_FAILED if final_state is not None and final_state['result']['status'] != 'passed'
+            else ExitCode.GENERAL_ERROR)
+
+
+def main():
+    """Preserve legacy behavior unless an observation is explicitly requested."""
+    requested = any(len(arg) > 2 and arg.startswith('--') and '--evidence-manifest'.startswith(arg)
+                    for arg in sys.argv[1:])
+    final_requested = any(len(arg) > 2 and arg.startswith('--') and '--final-project-check'.startswith(arg)
+                          for arg in sys.argv[1:])
+    if not requested and not final_requested:
+        return _main()
+    token = _evidence_context.set(None)
+    final_token = _final_check_context.set({} if final_requested else None)
+    json_mode = any(arg.startswith('--') and len(arg) > 2 and '--json'.startswith(arg)
+                    for arg in sys.argv[1:])
+    capture = io.StringIO()
+    try:
+        try:
+            with contextlib.redirect_stdout(capture) if json_mode else contextlib.nullcontext():
+                exit_code = _main()
+        except Exception:
+            exit_code = ExitCode.GENERAL_ERROR
+            if not json_mode:
+                print('Migration failed unexpectedly; only observed outcomes are reported.' if final_requested
+                      else 'Migration failed unexpectedly; evidence contains only observed outcomes.')
+        final_state = _final_check_context.get()
+        if final_state is not None:
+            final_state.setdefault('result', _final_check_unrun('prerequisite_not_met'))
+            if final_state.get('kind') != 'batch' and final_state['result']['status'] != 'passed' and exit_code == ExitCode.SUCCESS:
+                exit_code = ExitCode.VALIDATION_FAILED
+            temp = final_state.pop('temp_directory', None)
+            if temp is not None:
+                try:
+                    temp.cleanup()
+                except Exception:
+                    exit_code = ExitCode.GENERAL_ERROR
+                    final_state['cleanup_error'] = 'intermediate_directory_error'
+            if not json_mode:
+                if final_state.get('kind') == 'batch':
+                    for name, result in final_state.get('results', {}).items():
+                        check = result['final_project_check']
+                        print(f"  Final project check {name}: {check['status']}")
+                else:
+                    check = final_state['result']
+                    print(f"  Final project check: {check['status']}")
+                    for name in ('structure', 'json_integrity', 'openability_preflight', 'stability'):
+                        print(f"    {name}: {check[name]['status']} ({check[name]['reason']})")
+        state = _evidence_context.get()
+        if state is None:
+            if json_mode and final_state is not None:
+                if final_state.get('kind') == 'batch':
+                    payload = {'results': final_state.get('results', {})}
+                    if final_state.get('error'):
+                        payload['error'] = final_state['error']
+                else:
+                    payload = dict(final_state.get('payload', {}))
+                    if not payload:
+                        decoder = json.JSONDecoder()
+                        lines = capture.getvalue().splitlines()
+                        for index in range(len(lines) - 1, -1, -1):
+                            if not lines[index].lstrip().startswith('{'):
+                                continue
+                            try:
+                                candidate, _ = decoder.raw_decode('\n'.join(lines[index:]).lstrip())
+                                if isinstance(candidate, dict) and candidate.get('status') == 'error':
+                                    payload = candidate
+                                    break
+                            except ValueError:
+                                continue
+                    payload['final_project_check'] = final_state['result']
+                payload.update(status='success' if exit_code == ExitCode.SUCCESS else 'error',
+                               exit_code=int(exit_code))
+                if final_state.get('cleanup_error'):
+                    payload['cleanup_error'] = final_state['cleanup_error']
+                print(json.dumps(payload, indent=2, ensure_ascii=False))
+            return exit_code
+        if state.get('kind') == 'batch':
+            if json_mode:
+                payload = {'status': 'success' if exit_code == ExitCode.SUCCESS else 'error',
+                           'exit_code': int(exit_code), 'results': state['results']}
+                if state.get('error'):
+                    payload['error'] = state['error']
+                print(json.dumps(payload, indent=2))
+            else:
+                for name, result in state['results'].items():
+                    print(f"  Evidence {name}: {result.get('evidence_manifest') or result.get('evidence_error') or 'dry-run preview only'}")
+                    if 'conversion_diagnostics' in result:
+                        scan = result['conversion_diagnostics']
+                        print(f"    Conversion diagnostics: {scan['status']} ({scan['reason']})")
+                    if 'readiness_verified' in result:
+                        for env, check in result['readiness_verified'].items():
+                            print(f"    Integrity readiness {env}: {'ready' if check['ready'] else 'blocked'}")
+            return exit_code
+        try:
+            manifest, readiness, filename = _finish_evidence(state)
+        except Exception:
+            details = {'conversion_diagnostics': state['conversion']} if state.get('conversion_enabled') else {}
+            if not _cleanup_conversion_temp(state):
+                details['cleanup_error'] = 'intermediate_directory_error'
+            if json_mode:
+                print(json.dumps({'status': 'error', 'exit_code': int(ExitCode.GENERAL_ERROR),
+                                  'evidence_error': 'manifest_write_failed', **details,
+                                  **({'final_project_check': final_state['result']} if final_state is not None else {})}))
+            else:
+                print('Evidence manifest could not be written.')
+                if details:
+                    print('Conversion diagnostics: ' + state['conversion']['reason'])
+            return ExitCode.GENERAL_ERROR
+        cleanup_ok = _cleanup_conversion_temp(state)
+        if not cleanup_ok:
+            exit_code = ExitCode.GENERAL_ERROR
+        if json_mode:
+            print(json.dumps({'status': 'success' if exit_code == ExitCode.SUCCESS else 'error',
+                              'exit_code': int(exit_code), 'evidence_manifest': filename,
+                              'evidence': manifest.to_dict(), 'readiness': readiness,
+                                        **({'readiness_verified': state['readiness_verified']}
+                                            if state.get('verify_evidence') else {}),
+                              **({'cleanup_error': 'intermediate_directory_error'} if not cleanup_ok else {}),
+                              **({'final_project_check': final_state['result']} if final_state is not None else {}),
+                              **({'cleanup_error': final_state['cleanup_error']} if final_state is not None and final_state.get('cleanup_error') else {}),
+                              **({'conversion_diagnostics': state['conversion']}
+                                 if state.get('conversion_enabled') else {})}, indent=2))
+        else:
+            print('Evidence manifest: ' + (filename or 'dry-run preview only'))
+            if not cleanup_ok:
+                print('Temporary extraction cleanup failed.')
+            if state.get('conversion_enabled'):
+                print('Conversion diagnostics: ' + state['conversion']['status'] + ' (' + state['conversion']['reason'] + ')')
+            for name, result in readiness.items():
+                print(f"  Readiness {name}: {'ready' if result['ready'] else 'blocked'}")
+            if state.get('verify_evidence'):
+                for name, result in state['readiness_verified'].items():
+                    print(f"  Integrity readiness {name}: {'ready' if result['ready'] else 'blocked'}")
+        return exit_code
+    finally:
+        state = _evidence_context.get()
+        if state:
+            _cleanup_conversion_temp(state)
+        final_state = _final_check_context.get()
+        if final_state and final_state.get('temp_directory'):
+            final_state['temp_directory'].cleanup()
+        _final_check_context.reset(final_token)
+        _evidence_context.reset(token)
 
 
 if __name__ == '__main__':
