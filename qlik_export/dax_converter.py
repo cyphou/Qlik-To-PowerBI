@@ -849,6 +849,10 @@ def _parse_set_modifiers(set_expr: str, table_name: str = "") -> List[str]:
                 filters.append(val_list)
         else:
             # Single value
+            if re.fullmatch(r'YEAR\s*\(\s*TODAY\s*\(\s*\)\s*\)\s*-\s*1',
+                            values_str, flags=re.IGNORECASE):
+                filters.append(f'{tbl}[{field}] = YEAR(TODAY()) - 1')
+                continue
             val = values_str.strip('"').strip("'")
             try:
                 float(val)

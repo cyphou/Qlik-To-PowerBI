@@ -148,6 +148,33 @@ def _multi_table_objects():
 class TestProjectStructure:
     """Verify the overall .pbip project structure."""
 
+    def test_default_page_records_source_visual_identity(self, generator, tmp_dir):
+        objects = _minimal_objects()
+        objects['dashboards'] = []
+        project = generator.generate_project('TestReport', objects)
+        with open(os.path.join(project, 'visual_source_map.json'), encoding='utf-8') as file:
+            mappings = json.load(file)['visuals']
+        assert len(mappings) == 1
+        assert mappings[0]['source_name'] == 'Dashboard'
+        visual_id = mappings[0]['visual_id']
+        assert os.path.isfile(os.path.join(project, 'TestReport.Report', 'definition', 'pages',
+                                           'ReportSection', 'visuals', visual_id, 'visual.json'))
+
+    def test_dashboard_records_source_visual_identity(self, generator, tmp_dir):
+        objects = _minimal_objects()
+        objects['dashboards'] = [{'name': 'Sales', 'objects': [
+            {'type': 'worksheetReference', 'worksheetName': 'Dashboard',
+             'position': {'x': 0, 'y': 0, 'w': 300, 'h': 200}},
+        ]}]
+        project = generator.generate_project('TestReport', objects)
+        with open(os.path.join(project, 'visual_source_map.json'), encoding='utf-8') as file:
+            mappings = json.load(file)['visuals']
+        assert len(mappings) == 1
+        assert mappings[0]['source_name'] == 'Dashboard'
+        assert os.path.isfile(os.path.join(project, 'TestReport.Report', 'definition', 'pages',
+                                           'ReportSection', 'visuals', mappings[0]['visual_id'],
+                                           'visual.json'))
+
     def test_generate_creates_project_dir(self, generator, tmp_dir):
         obj = _minimal_objects()
         path = generator.generate_project("TestReport", obj)

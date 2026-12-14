@@ -1186,6 +1186,24 @@ def _validation_exception(exc):
     return f'validation_error: {type(exc).__name__}'
 
 
+def _write_internal_lineage_if_available(project_dir):
+    """Write static lineage for complete PBIP folders without changing migration status."""
+    try:
+        if not os.path.isdir(project_dir):
+            return None
+        entries = os.listdir(project_dir)
+        if not (any(name.endswith('.SemanticModel') and os.path.isdir(os.path.join(project_dir, name))
+                    for name in entries)
+                and any(name.endswith('.Report') and os.path.isdir(os.path.join(project_dir, name))
+                        for name in entries)):
+            return None
+        from powerbi_import.powerbi_internal_lineage import write_powerbi_lineage_artifacts
+        return write_powerbi_lineage_artifacts(project_dir)
+    except (OSError, ValueError, TypeError) as exc:
+        logger.warning('Static Power BI lineage could not be generated: %s', exc)
+        return None
+
+
 def _batch_openability(project_dir, ensure_open=True, verify_open=False,
                        autoheal=False, iterations=3, strict=False, rewrite_policy='balanced'):
     """Run explicitly required checks; failures must not be overridden by a gate."""
@@ -1222,6 +1240,7 @@ def _batch_openability(project_dir, ensure_open=True, verify_open=False,
             report = check_openability(project_dir)
             if not report.openable:
                 return False, {'stage': 'post_autoheal', 'result': report.to_dict()}
+        _write_internal_lineage_if_available(project_dir)
         return True, None
     except Exception as exc:
         return False, {'stage': 'validation', 'error': _validation_exception(exc)}
@@ -4823,6 +4842,21 @@ def _main():
                 print(f"  \u2713 Deployed to workspace: {args.deploy}")
         except Exception as exc:
             logger.warning("Deployment failed: %s", exc)
+
+    if results.get('generation') and not args.dry_run:
+        out_base = args.output_dir or os.path.join('artifacts', 'powerbi_projects', 'migrated')
+        lineage_paths = _write_internal_lineage_if_available(os.path.join(out_base, source_basename))
+        if lineage_paths and not json_mode:
+            print(f'  ✓ Static Power BI lineage: {lineage_paths[1]}')
+        if getattr(args, 'compare', False) or not getattr(args, 'no_compare', False):
+            try:
+                from powerbi_import.comparison_report import generate_comparison_report
+                generate_comparison_report(
+                    _intermediate_dir(), os.path.join(out_base, source_basename),
+                    source_app_path=args.qlik_file,
+                )
+            except Exception as exc:
+                logger.warning('Final comparison report could not be refreshed: %s', exc)
 
     # ── Manifest generation ───────────────────────────────────
     if getattr(args, 'manifest', False) and results.get('generation') and not args.dry_run:

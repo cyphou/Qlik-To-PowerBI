@@ -62,6 +62,18 @@ python migrate.py MyApp.qvf --skip-extraction --output-dir output/existing_json
 It shows the preparation flow in the comparison report: Qlik load-script steps, Power Query M steps, layer classification (Bronze/Silver/Gold/Mart), purpose tags, complexity scoring, and multi-source steps such as JOIN/CONCATENATE.
 For JSON-based runs, the comparison report falls back to the source app JSON `script` field when `loadscript.json` is unavailable, so lineage still renders in both single-file and batch runs.
 
+### Q: Where is Power BI internal lineage?
+Successful PBIP migrations also generate `powerbi_lineage.html` and
+`powerbi_lineage.json` in the project directory. They describe statically
+detected Power Query, model, DAX, and visual dependencies; they do not prove
+that Desktop loaded the model or that results match Qlik.
+
+### Q: What does static source table coverage mean?
+The comparison report checks source table and column names against uniquely
+matched TMDL table and source-column declarations. Unmatched or ambiguous
+tables are unresolved. A declaration is not proof of refresh, populated data,
+or equivalent results.
+
 ### Q: Why might the lineage section still appear smaller than expected?
 The report is data-dependent. Smaller apps will only show the steps present in that app. For JSON-based exports, the report now falls back to the `script` field in the source JSON when `loadscript.json` is unavailable.
 
@@ -69,6 +81,12 @@ The report is data-dependent. Smaller apps will only show the steps present in t
 Use a different `--output-dir` for each migration. The comparison report is
 written as `comparison_report.html` in the output directory, so subsequent
 migrations using the same output directory can overwrite it.
+
+### Q: What does a matched visual mean in the comparison report?
+Newly generated projects record source names and Power BI visual IDs in
+`visual_source_map.json`. A match requires an unambiguous source name and an
+existing, uniquely mapped target ID. It confirms identity, not visual or data
+equivalence. Older projects without this mapping must be regenerated to use it.
 
 ### Q: How do I run batch migrations across nested folders?
 Use `--batch-recursive` with `--batch` when your QVF or JSON exports are spread across subdirectories. The batch runner deduplicates by stem and processes `.json`, `.qvf`, and `.qvw` inputs.

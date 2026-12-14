@@ -1161,10 +1161,14 @@ def _adapt_dashboards(
 
     # Build visual lookup by sheet
     visual_by_sheet: Dict[str, List[Dict]] = {}
+    visuals_by_id: Dict[str, List[Dict]] = {}
     for viz in qlik_visuals:
         sheet_id = viz.get('sheetId', viz.get('sheet', ''))
         if sheet_id:
             visual_by_sheet.setdefault(sheet_id, []).append(viz)
+        visual_id = viz.get('id') or viz.get('qInfo', {}).get('qId')
+        if isinstance(visual_id, str) and visual_id:
+            visuals_by_id.setdefault(visual_id, []).append(viz)
 
     dashboards = []
     for sheet in qlik_sheets:
@@ -1176,7 +1180,25 @@ def _adapt_dashboards(
         height = sheet.get('height', 720)
 
         # Visuals on this sheet
-        sheet_visuals = visual_by_sheet.get(sheet_id, [])
+        sheet_visuals = list(visual_by_sheet.get(sheet_id, []))
+        included_visuals = {id(viz) for viz in sheet_visuals}
+        for cell in sheet.get('cells', []) or []:
+            if not isinstance(cell, dict):
+                continue
+            cell_id = cell.get('name') or cell.get('id')
+            candidates = visuals_by_id.get(cell_id, []) if isinstance(cell_id, str) else []
+            if len(candidates) != 1:
+                continue
+            viz = candidates[0]
+            assigned_sheet = viz.get('sheetId', viz.get('sheet', ''))
+            if id(viz) in included_visuals or (assigned_sheet and assigned_sheet != sheet_id):
+                continue
+            included_visuals.add(id(viz))
+            positioned_viz = dict(viz)
+            for key in ('bounds', 'col', 'row', 'colspan', 'rowspan'):
+                if key in cell:
+                    positioned_viz[key] = cell[key]
+            sheet_visuals.append(positioned_viz)
 
         # If no visuals matched by sheetId, try matching all visuals
         # for the first sheet (common in exports)

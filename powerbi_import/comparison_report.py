@@ -144,24 +144,39 @@ def _load_extracted(extract_dir):
     for name in names:
         path = os.path.join(extract_dir, f'{name}.json')
         data[name] = _load_json(path)
+    data['measures'] = _load_json(os.path.join(extract_dir, 'measures.json'))
+    if not data['worksheets']:
+        visualizations = _load_json(os.path.join(extract_dir, 'visualizations.json'))
+        if isinstance(visualizations, list):
+            data['worksheets'] = [
+                {
+                    'name': visual.get('title') or visual.get('name') or visual.get('id') or 'Unknown',
+                    'mark_type': visual.get('type', 'auto'),
+                    'fields': (visual.get('dimensions') or []) + (visual.get('measures') or []),
+                    'filters': visual.get('filters') or [],
+                }
+                for visual in visualizations if isinstance(visual, dict)
+            ]
     return data
 
 
 def _load_pbip(pbip_dir):
     """Load Power BI project artifacts from a .pbip directory."""
     result = {'pages': [], 'model': {}, 'report': {}}
+    source_map = _load_json(os.path.join(pbip_dir, 'visual_source_map.json'))
+    result['source_visual_map'] = source_map.get('visuals', []) if isinstance(source_map, dict) else []
     # Find report.json
     for root, dirs, files in os.walk(pbip_dir):
         for f in files:
             full = os.path.join(root, f)
             if f == 'report.json':
                 result['report'] = _load_json(full)
-            elif f.endswith('.json') and 'page' in root.lower():
-                result['pages'].append({'path': full, 'data': _load_json(full)})
-            elif f.endswith('.json') and 'visual' in f.lower():
+            elif f == 'visual.json':
                 result.setdefault('visuals', []).append(
                     {'path': full, 'data': _load_json(full)}
                 )
+            elif f == 'page.json':
+                result['pages'].append({'path': full, 'data': _load_json(full)})
     # Load migration report if present
     reports = glob.glob(os.path.join(pbip_dir, '..', 'migration_report_*.json'))
     if not reports:
@@ -185,6 +200,7 @@ def _compare_worksheets(extracted, pbip_data):
 
     pbi_pages = pbip_data.get('pages', [])
     pbi_visuals = pbip_data.get('visuals', [])
+    source_map = pbip_data.get('source_visual_map', [])
 
     for ws in worksheets:
         name = ws.get('name', 'Unknown')
@@ -192,14 +208,18 @@ def _compare_worksheets(extracted, pbip_data):
         tab_fields = ws.get('fields', [])
         tab_filters = ws.get('filters', [])
 
-        # Try to find matching PBI visual
         pbi_match = None
-        for v in (pbi_visuals or []):
-            vdata = v.get('data', {})
-            title = vdata.get('title', {}).get('text', '')
-            if title and (name.lower() in title.lower() or title.lower() in name.lower()):
-                pbi_match = vdata
-                break
+        source_count = sum(1 for item in worksheets if item.get('name', 'Unknown') == name)
+        mappings = [item for item in source_map if isinstance(item, dict)
+                    and item.get('source_name') == name and item.get('visual_id')]
+        if source_count == 1 and len(mappings) == 1:
+            visual_id = mappings[0]['visual_id']
+            id_count = sum(1 for item in source_map if isinstance(item, dict)
+                           and item.get('visual_id') == visual_id)
+            targets = [item.get('data', {}) for item in pbi_visuals
+                       if item.get('data', {}).get('name') == visual_id]
+            if id_count == 1 and len(targets) == 1:
+                pbi_match = targets[0]
 
         comparisons.append({
             'name': name,
@@ -210,7 +230,8 @@ def _compare_worksheets(extracted, pbip_data):
                 'filter_count': len(tab_filters),
             },
             'powerbi': {
-                'visual_type': pbi_match.get('visualType', 'N/A') if pbi_match else 'N/A',
+                'visual_type': (pbi_match.get('visual', {}).get('visualType', 'N/A')
+                                if pbi_match else 'N/A'),
                 'matched': pbi_match is not None,
             },
             'status': 'pass' if pbi_match else 'warn',
@@ -223,6 +244,13 @@ def _compare_calculations(extracted, pbip_data):
     calcs = extracted.get('calculations', [])
     if isinstance(calcs, dict):
         calcs = calcs.get('calculations', [])
+    if not calcs:
+        measures = extracted.get('measures', [])
+        if isinstance(measures, list):
+            calcs = [
+                {'name': measure.get('name', ''), 'role': 'measure'}
+                for measure in measures if isinstance(measure, dict)
+            ]
 
     results = []
     for calc in calcs[:50]:  # Limit for report size
@@ -249,11 +277,56 @@ def _compare_datasources(extracted):
         tables = d.get('tables', [])
         summary.append({
             'name': name,
-            'type': conn.get('class', conn.get('type', 'unknown')),
-            'table_count': len(tables),
-            'column_count': sum(len(t.get('columns', [])) for t in tables),
+            'type': conn.get('class', conn.get('type', d.get('connectionType', 'unknown'))),
+            'table_count': len(tables) if tables else int(bool(d.get('tableName'))),
+            'column_count': (sum(len(t.get('columns', [])) for t in tables)
+                             if tables else len(d.get('columns', []))),
         })
     return summary
+
+
+def _compare_table_coverage(extracted, pbip_dir):
+    """Compare source columns with declared model columns, not loaded data."""
+    from pathlib import Path
+    from powerbi_import.powerbi_internal_lineage import _parse_tmdl_table, _table_artifact_files
+
+    root = Path(pbip_dir)
+    tables = [_parse_tmdl_table(path, root) for path in _table_artifact_files(root)]
+    datasources = extracted.get('datasources', [])
+    if isinstance(datasources, dict):
+        datasources = datasources.get('datasources', [])
+    source_tables = []
+    for datasource in datasources:
+        if not isinstance(datasource, dict):
+            continue
+        nested = datasource.get('tables') or []
+        candidates = nested if nested else [datasource]
+        for table in candidates:
+            if not isinstance(table, dict):
+                continue
+            name = table.get('tableName') or table.get('name')
+            if not isinstance(name, str) or not name:
+                continue
+            columns = [column.get('name') if isinstance(column, dict) else column
+                       for column in (table.get('columns') or [])]
+            source_tables.append((name, [column for column in columns
+                                         if isinstance(column, str) and column]))
+
+    coverage = []
+    for name, columns in source_tables:
+        targets = [table for table in tables if table['name'].casefold() == name.casefold()]
+        source_count = sum(1 for source_name, _ in source_tables
+                           if source_name.casefold() == name.casefold())
+        if len(targets) != 1 or source_count != 1:
+            coverage.append({'name': name, 'status': 'unresolved', 'columns': len(columns),
+                             'declared': None})
+            continue
+        target = targets[0]
+        target_names = {column['source_column'].casefold() for column in target['columns']
+                        if column.get('source_column')}
+        coverage.append({'name': name, 'status': 'declared', 'columns': len(columns),
+                         'declared': sum(1 for column in columns if column.casefold() in target_names)})
+    return coverage
 
 
 # ────────────────────────────────────────────────────────
@@ -327,6 +400,7 @@ def generate_comparison_report(
     # Counts
     ws_total = len(ws_compare)
     ws_matched = sum(1 for w in ws_compare if w['status'] == 'pass')
+    target_visual_total = len(pbip_data.get('visuals', []))
     calc_total = len(calc_compare)
     ds_total = len(ds_compare)
 
@@ -370,7 +444,8 @@ def generate_comparison_report(
     fidelity = migration_report.get('overall_fidelity', 'N/A')
     parts.append(f"""
 <div class="summary">
-  <div class="card"><h3>Worksheets</h3><div class="val">{ws_total}</div></div>
+    <div class="card"><h3>Source Visuals</h3><div class="val">{ws_total}</div></div>
+    <div class="card"><h3>Power BI Visuals</h3><div class="val">{target_visual_total}</div></div>
   <div class="card"><h3>Matched Visuals</h3><div class="val">{ws_matched}/{ws_total}</div></div>
   <div class="card"><h3>Calculations</h3><div class="val">{calc_total}</div></div>
   <div class="card"><h3>Datasources</h3><div class="val">{ds_total}</div></div>
@@ -533,7 +608,8 @@ def generate_comparison_report(
             pass
 
     # ── Worksheet comparison ──
-    parts.append('<h2>Worksheet → Visual Mapping</h2>')
+    parts.append('<h2>Source Visual → Power BI Visual</h2>')
+    parts.append('<p>Matching uses recorded source-to-visual identities, not visual or data equivalence; unmatched does not necessarily mean missing.</p>')
     for ws in ws_compare:
         badge_cls = ws['status']
         badge_txt = 'Matched' if badge_cls == 'pass' else 'Unmatched'
@@ -559,7 +635,7 @@ def generate_comparison_report(
 
     # ── Calculation comparison ──
     if calc_compare:
-        parts.append('<h2>Calculation Conversions</h2>')
+        parts.append('<h2>Source Calculations</h2>')
         parts.append('<table><tr><th>Name</th><th>Source Formula</th><th>Role</th></tr>')
         for c in calc_compare:
             parts.append(
@@ -578,6 +654,26 @@ def generate_comparison_report(
                 f"<tr><td>{_esc(d['name'])}</td><td>{_esc(d['type'])}</td>"
                 f"<td>{d['table_count']}</td><td>{d['column_count']}</td></tr>"
             )
+        parts.append('</table>')
+
+    try:
+        table_coverage = _compare_table_coverage(extracted, pbip_dir)
+    except (OSError, ValueError, TypeError) as exc:
+        logger.warning('Static table coverage unavailable: %s', exc)
+        table_coverage = None
+    parts.append('<h2>Static Source Table Coverage</h2>')
+    parts.append('<p>Column declarations only; refresh, values, placeholder columns, and parity are not verified.</p>')
+    if table_coverage is None:
+        parts.append('<p>Coverage unavailable: model metadata could not be read.</p>')
+    elif not table_coverage:
+        parts.append('<p>No source tables available for comparison.</p>')
+    else:
+        parts.append('<table><tr><th>Source table</th><th>Model match</th><th>Declared source columns</th></tr>')
+        for table in table_coverage:
+            declared = ('unresolved' if table['declared'] is None
+                        else f"{table['declared']}/{table['columns']}")
+            parts.append(f"<tr><td>{_esc(table['name'])}</td><td>{_esc(table['status'])}</td>"
+                         f"<td>{_esc(declared)}</td></tr>")
         parts.append('</table>')
 
     # ── Migration report items ──

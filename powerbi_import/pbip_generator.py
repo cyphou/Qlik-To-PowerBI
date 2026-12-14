@@ -470,6 +470,8 @@ class PowerBIProjectGenerator:
                 visual_json["visual"]["objects"]["border"] = [{"properties": border_props}]
 
         _write_json(os.path.join(visual_dir, 'visual.json'), visual_json, ensure_ascii=False)
+        if ws_data and ws_name and hasattr(self, '_source_visual_map'):
+            self._source_visual_map.append({'source_name': ws_name, 'visual_id': visual_id})
 
     @staticmethod
     def _parse_rich_text_runs(obj):
@@ -729,6 +731,7 @@ class PowerBIProjectGenerator:
         
         # Build field mapping from source to Power BI model
         self._build_field_mapping(converted_objects)
+        self._source_visual_map = []
         
         report_dir = os.path.join(project_dir, f"{report_name}.Report")
         
@@ -1092,6 +1095,7 @@ class PowerBIProjectGenerator:
                         visual_json["visual"]["query"] = query
                 
                 _write_json(os.path.join(visual_dir, 'visual.json'), visual_json, ensure_ascii=False)
+                self._source_visual_map.append({'source_name': ws_name, 'visual_id': visual_id})
                 
                 x += 320
                 if x > 1000:
@@ -1218,6 +1222,8 @@ class PowerBIProjectGenerator:
                         except (PermissionError, OSError):
                             pass  # Skip if still locked
         
+        _write_json(os.path.join(project_dir, 'visual_source_map.json'),
+                    {'visuals': self._source_visual_map}, ensure_ascii=False)
         return report_dir
     
     def _build_field_mapping(self, converted_objects):

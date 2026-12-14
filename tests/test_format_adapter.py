@@ -577,6 +577,27 @@ class TestChartTypeMapping:
 
 class TestDashboardAdaptation:
 
+    def test_sheet_cells_resolve_unique_visual_ids_and_positions(self):
+        data = {
+            'visualizations': [
+                {'id': 'chart-1', 'title': 'Revenue', 'type': 'kpi'},
+                {'id': 'chart-2', 'title': 'Orders', 'type': 'barchart'},
+                {'id': 'duplicate', 'title': 'Ambiguous 1'},
+                {'id': 'duplicate', 'title': 'Ambiguous 2'},
+            ],
+            'sheets': [
+                {'id': 'sheet-1', 'name': 'First', 'cells': [
+                    {'name': 'chart-1', 'col': 2, 'row': 1, 'colspan': 3, 'rowspan': 2},
+                    {'name': 'duplicate'},
+                ]},
+                {'id': 'sheet-2', 'name': 'Second', 'cells': [{'name': 'chart-2'}]},
+            ],
+        }
+        dashboards = adapt_qlik_for_generation(data)['dashboards']
+        assert [obj['worksheetName'] for obj in dashboards[0]['objects']] == ['Revenue']
+        assert dashboards[0]['objects'][0]['position'] == {'x': 800, 'y': 300, 'w': 390, 'h': 200}
+        assert [obj['worksheetName'] for obj in dashboards[1]['objects']] == ['Orders']
+
     def test_sheets_become_dashboards(self, full_qlik_data):
         result = adapt_qlik_for_generation(full_qlik_data)
         assert len(result['dashboards']) >= 1

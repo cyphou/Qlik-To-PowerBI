@@ -158,6 +158,16 @@ class TestSetAnalysis:
         result = dax("Sum({<Year={$(=Year(Today())-1)}>} Sales)")
         assert "CALCULATE" in result
 
+    @pytest.mark.parametrize('variables', [None, {'vCurrentYear': 'Year(Today())'}])
+    def test_previous_year_expansion_is_numeric_expression(self, variables):
+        result = dax("Sum({<Year={$(=Year(Today())-1)}>} Amount)", variables=variables)
+        assert "'Sales'[Year] = YEAR(TODAY()) - 1" in result
+        assert '"YEAR(TODAY())' not in result
+
+    def test_quoted_previous_year_text_remains_literal(self):
+        result = dax("Sum({<Year={'YEAR(TODAY())-1'}>} Amount)")
+        assert "'Sales'[Year] = \"YEAR(TODAY())-1\"" in result
+
     def test_set_1_all_context(self):
         result = dax("Sum({1<Year={2024}>} Sales)")
         assert "ALL" in result

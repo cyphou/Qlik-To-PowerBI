@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Compare Qlik source tables and columns with declared Power BI model columns;
+  ambiguous names remain unresolved and declaration coverage does not prove
+  refresh, loaded data, or semantic equivalence.
+- Generate static Power BI internal lineage JSON and HTML for complete PBIP
+  projects after healing, including Power Query, model, and visual references.
+  The report does not execute queries or establish runtime or data parity.
+- Convert the recognized `$(=Year(Today())-1)` set modifier to a numeric DAX
+  expression instead of a quoted string; field binding and value parity still
+  require model-level verification.
+- Restore Qlik sheet layouts when cells refer to uniquely identified visuals
+  by name or ID, preserving the cell grid positions and leaving ambiguous
+  references unresolved.
 - Accept a semantic-model-only PBIP in project validation when its manifest
   explicitly declares only semantic model artifacts; ambiguous manifests still
   require a report.

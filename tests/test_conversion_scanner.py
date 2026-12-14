@@ -300,6 +300,95 @@ def test_public_api_and_comparison_report_include_safe_partial_summary(tmp_path,
     assert secret not in html
 
 
+def test_comparison_loads_qlik_visualizations_and_pbir_visuals(tmp_path):
+    from powerbi_import.comparison_report import _compare_worksheets, _load_extracted, _load_pbip
+
+    extract = tmp_path / 'extract'
+    extract.mkdir()
+    (extract / 'visualizations.json').write_text(json.dumps([
+        {'name': 'Sales', 'type': 'barchart', 'dimensions': [{'field': 'Region'}],
+         'measures': [{'expression': 'Sum(Amount)'}]},
+    ]), encoding='utf-8')
+    (extract / 'measures.json').write_text(json.dumps([
+        {'name': 'Revenue', 'expression': 'Sum(Amount)'},
+    ]), encoding='utf-8')
+    (extract / 'datasources.json').write_text(json.dumps([
+        {'name': 'Sales', 'tableName': 'Sales', 'connectionType': 'csv',
+         'columns': [{'name': 'Region'}, {'name': 'Amount'}]},
+    ]), encoding='utf-8')
+    page = tmp_path / 'project' / 'Report' / 'definition' / 'pages' / 'Page1'
+    visual = page / 'visuals' / 'Visual1'
+    visual.mkdir(parents=True)
+    (page / 'page.json').write_text('{}', encoding='utf-8')
+    (visual / 'visual.json').write_text(json.dumps({'visual': {'visualType': 'card'}}),
+                                         encoding='utf-8')
+
+    data = _load_extracted(str(extract))
+    pbip = _load_pbip(str(tmp_path / 'project'))
+    comparisons = _compare_worksheets(data, pbip)
+    assert len(pbip['pages']) == 1
+    assert len(pbip['visuals']) == 1
+    assert len(comparisons) == 1
+    assert comparisons[0]['source']['mark_type'] == 'barchart'
+    assert comparisons[0]['source']['field_count'] == 2
+    assert comparisons[0]['status'] == 'warn'
+    report = tmp_path / 'comparison.html'
+    generate_comparison_report(str(extract), str(tmp_path / 'project'), str(report),
+                               include_lineage=False)
+    html = report.read_text(encoding='utf-8')
+    assert '<h3>Source Visuals</h3><div class="val">1</div>' in html
+    assert '<h3>Power BI Visuals</h3><div class="val">1</div>' in html
+    assert '<h3>Matched Visuals</h3><div class="val">0/1</div>' in html
+    assert '<h3>Calculations</h3><div class="val">1</div>' in html
+    assert 'Revenue' in html
+    assert '<td>Sales</td><td>csv</td><td>1</td><td>2</td>' in html
+    assert 'unmatched does not necessarily mean missing' in html
+
+
+def test_comparison_matches_only_unambiguous_existing_visual_ids():
+    from powerbi_import.comparison_report import _compare_worksheets
+
+    extracted = {'worksheets': [{'name': 'Sales'}, {'name': 'Costs'}, {'name': 'Missing'}]}
+    pbip = {
+        'visuals': [{'data': {'name': 'visual1', 'visual': {'visualType': 'card'}}},
+                    {'data': {'name': 'visual2', 'visual': {'visualType': 'tableEx'}}}],
+        'source_visual_map': [
+            {'source_name': 'Sales', 'visual_id': 'visual1'},
+            {'source_name': 'Costs', 'visual_id': 'visual2'},
+            {'source_name': 'Costs', 'visual_id': 'visual1'},
+            {'source_name': 'Missing', 'visual_id': 'not-present'},
+        ],
+    }
+    comparisons = _compare_worksheets(extracted, pbip)
+    assert [item['status'] for item in comparisons] == ['warn', 'warn', 'warn']
+    pbip['source_visual_map'] = [pbip['source_visual_map'][0]]
+    comparisons = _compare_worksheets(extracted, pbip)
+    assert comparisons[0]['status'] == 'pass'
+    assert comparisons[0]['powerbi']['visual_type'] == 'card'
+    assert all(item['status'] == 'warn' for item in comparisons[1:])
+
+
+def test_static_source_table_coverage_does_not_claim_data_parity(tmp_path):
+    from powerbi_import.comparison_report import _compare_table_coverage
+
+    tables = tmp_path / 'App.SemanticModel' / 'definition' / 'tables'
+    tables.mkdir(parents=True)
+    (tables / 'Sales.tmdl').write_text(
+        'table Sales\n\tcolumn Amount\n\t\tsourceColumn: Amount\n'
+        '\tpartition Sales = m\n\t\tsource = let Source = #table({}, {}) in Source\n',
+        encoding='utf-8',
+    )
+    extracted = {'datasources': [
+        {'name': 'Sales', 'tableName': 'Sales', 'columns': [{'name': 'Amount'}, {'name': 'Missing'}]},
+        {'name': 'Other', 'tableName': 'Other', 'columns': [{'name': 'Id'}]},
+    ]}
+    coverage = _compare_table_coverage(extracted, str(tmp_path))
+    assert coverage[0] == {'name': 'Sales', 'status': 'declared', 'columns': 2, 'declared': 1}
+    assert coverage[1] == {'name': 'Other', 'status': 'unresolved', 'columns': 1, 'declared': None}
+    extracted['datasources'].append({'name': 'Duplicate', 'tableName': 'Sales', 'columns': []})
+    assert _compare_table_coverage(extracted, str(tmp_path))[0]['status'] == 'unresolved'
+
+
 def test_comparison_scan_failure_is_visible_without_exception_contents(tmp_path, monkeypatch):
     import qlik_export
     def fail(_):
