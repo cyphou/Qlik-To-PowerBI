@@ -676,11 +676,23 @@ class ArtifactValidator:
 
         # Check .pbip file
         pbip_file = project_dir / f'{report_name}.pbip'
+        model_only_project = False
         if pbip_file.exists():
             files_checked += 1
             valid, err = cls.validate_json_file(pbip_file)
             if not valid:
                 errors.append(err)
+            elif len(list(project_dir.glob('*.pbip'))) == 1:
+                try:
+                    with open(pbip_file, 'r', encoding='utf-8') as f:
+                        manifest = json.load(f)
+                    artifacts = manifest.get('artifacts', []) if isinstance(manifest, dict) else []
+                    model_only_project = isinstance(artifacts, list) and bool(artifacts) and all(
+                        isinstance(item, dict) and 'semanticModel' in item and 'report' not in item
+                        for item in artifacts
+                    )
+                except (json.JSONDecodeError, OSError):
+                    pass
         else:
             errors.append(f'Missing .pbip file: {pbip_file.name}')
 
@@ -771,7 +783,7 @@ class ArtifactValidator:
                                                     warnings.extend(pbir_errs)
                                             except Exception:
                                                 pass
-        else:
+        elif not model_only_project:
             errors.append(f'Missing Report directory: {report_dir.name}')
 
         # Check SemanticModel directory

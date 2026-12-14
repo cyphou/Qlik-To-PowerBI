@@ -15,9 +15,33 @@ from powerbi_import.self_healing_v3 import (
     _heal_datatype_casing,
     _heal_duplicate_relationships,
     _heal_hidden_key,
+    _heal_dax_unbalanced_brackets,
     _DATATYPE_CANONICAL,
     _V3_HEALERS,
 )
+
+
+class TestDaxBracketHealing(unittest.TestCase):
+    def test_preserves_escaped_brackets_and_quoted_text(self):
+        expressions = ["'Sales'[Net]] Value]", 'IF([Value] = "]", 1, 0)',
+                       "'Sales'[Owner's Value]"]
+        model = {'model': {'tables': [{'name': 'Sales', 'measures': [
+            {'name': str(index), 'expression': expression}
+            for index, expression in enumerate(expressions)
+        ]}]}}
+        self.assertEqual(_heal_dax_unbalanced_brackets(model), 0)
+        self.assertEqual([item['expression'] for item in model['model']['tables'][0]['measures']],
+                         expressions)
+
+    def test_repairs_unmatched_brackets_without_changing_string_literals(self):
+        model = {'model': {'tables': [{'name': 'Sales', 'measures': [
+            {'name': 'extra', 'expression': '[Value] + ] + "]"'},
+            {'name': 'missing', 'expression': '[Value'},
+        ]}]}}
+        self.assertEqual(_heal_dax_unbalanced_brackets(model), 2)
+        measures = model['model']['tables'][0]['measures']
+        self.assertEqual(measures[0]['expression'], '[Value] +  + "]"')
+        self.assertEqual(measures[1]['expression'], '[Value]')
 
 
 class TestRunV3Healers(unittest.TestCase):

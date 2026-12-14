@@ -112,6 +112,32 @@ def _make_project(root, name="TestApp", *, tables=None, model_refs=None,
     return proj
 
 
+class TestValidateProjectModelOnly(unittest.TestCase):
+    def test_manifest_controls_report_requirement(self):
+        cases = [
+            ([{'semanticModel': {'path': 'App.SemanticModel'}}], True),
+            ([{'semanticModel': {'path': 'App.SemanticModel'}},
+              {'report': {'path': 'App.Report'}}], False),
+            ([], False),
+            ({'semanticModel': {'path': 'App.SemanticModel'}}, False),
+        ]
+        for artifacts, model_only in cases:
+            with self.subTest(artifacts=artifacts), tempfile.TemporaryDirectory() as tmp:
+                project = Path(tmp) / 'App'
+                definition = project / 'App.SemanticModel' / 'definition'
+                definition.mkdir(parents=True)
+                (project / 'App.pbip').write_text(
+                    json.dumps({'artifacts': artifacts}), encoding='utf-8'
+                )
+                (definition / 'model.tmdl').write_text('model Model\n', encoding='utf-8')
+                result = ArtifactValidator.validate_project(project)
+                self.assertEqual(result['valid'], model_only, result['errors'])
+                self.assertEqual(
+                    'Missing Report directory: App.Report' in result['errors'],
+                    not model_only,
+                )
+
+
 class TestValidateFileStructure(unittest.TestCase):
     """Tests for ArtifactValidator.validate_file_structure()."""
 

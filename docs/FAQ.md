@@ -65,6 +65,11 @@ For JSON-based runs, the comparison report falls back to the source app JSON `sc
 ### Q: Why might the lineage section still appear smaller than expected?
 The report is data-dependent. Smaller apps will only show the steps present in that app. For JSON-based exports, the report now falls back to the `script` field in the source JSON when `loadscript.json` is unavailable.
 
+### Q: How do I keep comparison reports for multiple applications?
+Use a different `--output-dir` for each migration. The comparison report is
+written as `comparison_report.html` in the output directory, so subsequent
+migrations using the same output directory can overwrite it.
+
 ### Q: How do I run batch migrations across nested folders?
 Use `--batch-recursive` with `--batch` when your QVF or JSON exports are spread across subdirectories. The batch runner deduplicates by stem and processes `.json`, `.qvf`, and `.qvw` inputs.
 

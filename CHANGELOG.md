@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Accept a semantic-model-only PBIP in project validation when its manifest
+  explicitly declares only semantic model artifacts; ambiguous manifests still
+  require a report.
+- Preserve escaped brackets in DAX identifiers and brackets in quoted strings
+  when repairing unbalanced DAX brackets. These checks do not establish
+  Power BI Desktop runtime or value parity.
+
 ## v12.1.0 — Binary QVF Export Support & Model Robustness
 
 ### New Capabilities
