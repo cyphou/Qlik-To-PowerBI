@@ -30,6 +30,15 @@ class TestDocumentationStructure:
 class TestDocumentationContent:
     """Test content quality."""
 
+    def test_deterministic_guide_distinguishes_static_and_runtime_checks(self, project_root_dir):
+        guide = project_root_dir / 'docs' / 'guides' / 'DETERMINISTIC_MIGRATION.md'
+        content = guide.read_text(encoding='utf-8')
+        assert 'byte-identical' in content
+        assert 'Desktop runtime probe' in content
+        assert 'not a pass' in content
+        assert 'BLANK()' in content
+        assert 'DETERMINISTIC_MIGRATION.md' in (project_root_dir / 'README.md').read_text(encoding='utf-8')
+
     def test_readme_mentions_tmdl(self, project_root_dir):
         content = (project_root_dir / "README.md").read_text("utf-8")
         assert "TMDL" in content, "README should mention TMDL format"

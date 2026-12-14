@@ -12,6 +12,7 @@ Central navigation for all project documentation.
 - [Quick Start](guides/QUICK_START.md)
 - [Migration Guide](guides/MIGRATION_GUIDE.md)
 - [CLI Reference](guides/CLI_REFERENCE.md)
+- [Deterministic Migration Guide](guides/DETERMINISTIC_MIGRATION.md)
 - [Deployment Guide](guides/DEPLOYMENT_GUIDE.md)
 
 ## Core References

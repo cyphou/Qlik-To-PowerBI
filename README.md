@@ -7,7 +7,6 @@
 ![Python](https://img.shields.io/badge/python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white)
 ![Version](https://img.shields.io/badge/version-12.0.0-blue?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-yellow?style=flat-square)
-![Openability](https://img.shields.io/badge/openability-checked-success?style=flat-square)
 
 Migrate Qlik Sense applications to Power BI `.pbip` projects with one command, while keeping the output structured, validated, and easy to inspect.
 
@@ -15,11 +14,11 @@ Migrate Qlik Sense applications to Power BI `.pbip` projects with one command, w
 
 ```mermaid
 flowchart LR
-  A[Qlik App\n.qvf / .json / .qvw] --> B[Extraction\nqlik_export/]
-  B --> C[Conversion\nDAX + Power Query M + TMDL]
-  C --> D[Validation\nSchema + relationship + Desktop openability]
-  D --> E[Power BI Project\n.pbip + SemanticModel + Report]
-  E --> F[Comparison & Lineage\nHTML reports]
+  A[Qlik App\n.qvf / .json / .qvw] --> B[Extraction\nIntermediate JSON]
+  B --> C[Conversion + Generation\nDAX + Power Query M + PBIP]
+  C --> D[Static checks + optional repair]
+  D --> E[PBIP + comparison + lineage]
+  E -.-> F[Separate Desktop and data validation]
 ```
 
 ## Architecture
@@ -33,7 +32,7 @@ flowchart TB
 
   subgraph PowerBI
     C[Conversion Layer\nDAX + M + TMDL]
-    D[Validation Layer\nDesktop openability + QA]
+    D[Static Validation\nPreflight + optional QA]
     E[Generated Project\n.pbip + Report + SemanticModel]
   end
 
@@ -43,8 +42,10 @@ flowchart TB
     H[End-to-End Lineage]
   end
 
-  A --> B --> C --> D --> E
+  A --> B --> C --> E --> D
+  B --> F
   E --> F
+  B --> G
   E --> G
   E --> H
 ```
@@ -53,7 +54,7 @@ flowchart TB
 
 - 🧭 Input: `.qvf`, `.json`, or `.qvw` with converted siblings
 - 🧱 Output: Power BI `.pbip` projects with Semantic Model and Report folders
-- 🔁 Workflow: extraction → conversion → validation → Desktop openability checks
+- 🔁 Workflow: extraction → conversion → generation → static validation and review
 - 🧪 Quality gates: schema validation, DAX checks, M checks, relationship checks, and post-generation validation
 - 📚 Parity-friendly docs: clear CLI entry points, report artifacts, and lineage sections
 
@@ -77,7 +78,7 @@ flowchart TB
 
 ## Why This Project
 
-This repository is designed for repeatable Qlik-to-Power-BI migration work, with a presentation style closer to a polished product README than a raw tool dump.
+This repository supports repeatable Qlik-to-Power-BI migration work with explicit validation and review steps.
 
 - ✨ Clear first-run path for new users
 - 🛠️ Direct CLI usage for automation and batch migration
@@ -114,8 +115,21 @@ python migrate.py ./exports
 python migrate.py app.qvf --out ./output
 ```
 
-Input routing, binary model discovery, many-to-many bridge generation,
-validation, repair, and Power BI Desktop openability checks are automatic.
+The default flow includes static validation and an openability guard; its repair
+fallback can alter model semantics. Opening the generated project in Power BI
+Desktop and validating its data are separate steps.
+
+## Determinism And Validation
+
+The core pipeline uses rule-based extraction, conversion and repair. This does
+not guarantee byte-identical output, complete conversion or equivalent results:
+generated identifiers and timestamps can vary, and unsupported expressions may
+require review. LLM refinement is optional and is not part of the default flow.
+
+Static checks do **not** prove Desktop opens the project, refresh succeeds, or
+the migrated results match Qlik. Inspect repair actions and independently test
+the model, data and visuals before relying on a migration. See the
+[Deterministic Migration Guide](docs/guides/DETERMINISTIC_MIGRATION.md).
 
 ## Core Capabilities
 
@@ -141,10 +155,10 @@ Open the `.pbip` directly in Power BI Desktop (Developer Mode).
 
 ## Reports And Lineage
 
-- 📊 [comparison_report.html](artifacts/powerbi_projects/comparison_report.html) — side-by-side migration comparison
-- 🧬 End-to-end lineage — source field → M → DAX → TMDL → visual
-- 🧪 Data preparation lineage — Qlik script flow and Power Query M steps
-- 🧰 Desktop openability checks — generated projects are tested against Power BI Desktop behavior
+- 📊 `comparison_report.html` — comparison and static source table coverage
+- 🧬 `powerbi_lineage.html` / `.json` — static Power BI internal lineage
+- 🧪 Data preparation lineage — script or M steps found by static analysis
+- 🧰 The optional Desktop runtime probe is separate from the static preflight
 
 ## Documentation
 
@@ -164,6 +178,7 @@ Useful lineage and validation references:
 
 - [Data Preparation Lineage](docs/DATA_PREP_LINEAGE.md)
 - [Data Prep Lineage Guide](docs/DATA_PREP_LINEAGE_GUIDE.md)
+- [Deterministic Migration Guide](docs/guides/DETERMINISTIC_MIGRATION.md)
 - [Tableau parity roadmap](docs/reports/TABLEAU_PARITY_SYNC_ROADMAP_2026-06-24.md)
 
 ## Testing
