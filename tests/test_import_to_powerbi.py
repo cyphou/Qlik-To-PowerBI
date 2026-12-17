@@ -10,6 +10,7 @@ import sys
 import json
 import pytest
 import tempfile
+import unittest
 from pathlib import Path
 from unittest.mock import patch, MagicMock
 
@@ -18,6 +19,54 @@ _project_root = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_project_root))
 
 from powerbi_import.import_to_powerbi import PowerBIImporter
+from powerbi_import.tmdl_generator import RLSConversionError
+
+
+class TestRLSConversionPropagation(unittest.TestCase):
+
+    def test_generate_powerbi_project_propagates_unsafe_rls_conversion(self):
+        objects = {
+            'datasources': [{
+                'name': 'Sales',
+                'tables': [{'name': 'Orders', 'columns': [
+                    {'name': 'Region', 'dataType': 'string'},
+                ]}],
+            }],
+            'user_filters': [{
+                'type': 'calculated_security',
+                'name': 'RestrictedSales',
+                'formula': 'ISMEMBEROF("Sales") AND [Region] = "West"',
+            }],
+        }
+        with tempfile.TemporaryDirectory() as output_dir:
+            with self.assertRaisesRegex(RLSConversionError, 'RestrictedSales'):
+                PowerBIImporter().generate_powerbi_project('TestReport', objects, output_dir=output_dir)
+
+
+def test_import_passes_engine_uniqueness_to_project_generation():
+    importer = PowerBIImporter()
+    objects = {'datasources': [{'tables': [{'name': 'Budget3', 'columns': [{'name': 'BudKey'}]}]}]}
+    with patch.object(importer, '_load_converted_objects', return_value=objects), \
+         patch.object(importer, 'generate_powerbi_project', return_value=None) as generate:
+        importer.import_all(report_name='App', source_uniqueness={('Budget3', 'BudKey'): False})
+    column = generate.call_args.args[1]['datasources'][0]['tables'][0]['columns'][0]
+    assert column['sourceIsUnique'] is False
+
+
+def test_import_uses_explicit_engine_sources_without_guessing_relationships(tmp_path):
+    source = tmp_path / 'source'
+    source.mkdir()
+    (source / 'datasources.json').write_text('[]', encoding='utf-8')
+    importer = PowerBIImporter(source_dir=str(source))
+    override = [{'tableName': 'Orders', 'connectionType': 'csv',
+                 'connection': {'path': 'orders.csv', 'quoteStyle': 'Csv'},
+                 'columns': [{'name': 'Customer', 'dataType': 'string'}]}]
+    with patch.object(importer, 'generate_powerbi_project', return_value=None) as generate:
+        importer.import_all(report_name='App', source_datasources=override)
+    objects = generate.call_args.args[1]
+    assert objects['datasources'][0]['name'] == 'Orders'
+    assert objects['datasources'][0]['connection']['quoteStyle'] == 'Csv'
+    assert objects['_disable_inferred_relationships'] is True
 
 
 # ── Fixtures ────────────────────────────────────────────────────────
@@ -215,6 +264,17 @@ class TestConvertedObjectsLoading:
 # ── import_all tests (with mocked generation) ───────────────────────
 
 class TestImportAll:
+
+    def test_import_passes_field_value_orders_to_generation(self, qlik_json_dir, monkeypatch):
+        importer = PowerBIImporter(source_dir=qlik_json_dir)
+        captured = {}
+        def generate(report_name, converted_objects, **kwargs):
+            captured.update(converted_objects)
+            return None
+        monkeypatch.setattr(importer, 'generate_powerbi_project', generate)
+        snapshot = {'maptype': [{'position': 1, 'text': 'roadmap', 'number': None}]}
+        importer.import_all(field_value_orders=snapshot, validate=False)
+        assert captured['_field_value_orders'] == snapshot
 
     def test_import_all_no_datasources_prints_error(self, empty_json_dir, capsys):
         """import_all with empty datasources should print error and return."""

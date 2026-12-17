@@ -16,6 +16,29 @@ from qlik_export.format_adapter import (
 )
 
 
+def test_csv_delimiter_reaches_power_query_generator(minimal_qlik_data):
+    from qlik_export.m_query_generator import _gen_m_csv
+    minimal_qlik_data['datasources'][0]['connectionType'] = 'csv'
+    minimal_qlik_data['datasources'][0]['connection']['delimiter'] = ';'
+    source = adapt_qlik_for_generation(minimal_qlik_data)['datasources'][0]
+    assert source['connection']['delimiter'] == ';'
+    assert 'Delimiter=";"' in _gen_m_csv(source)
+
+
+def test_source_declared_text_identifier_is_not_inferred_as_numeric(empty_qlik_data):
+    from qlik_export.extraction_orchestrator import ExtractionOrchestrator
+    extracted = ExtractionOrchestrator()._build_datasources({'datasources': [{
+        'name': 'Customers', 'columns': [
+            {'name': 'CustomerID', 'dataType': 'string'},
+            {'name': 'OrderID'},
+        ],
+    }]})
+    empty_qlik_data['datasources'] = extracted
+    columns = adapt_qlik_for_generation(empty_qlik_data)['datasources'][0]['tables'][0]['columns']
+    assert columns[0]['datatype'] == 'string'
+    assert columns[1]['datatype'] == 'int64'
+
+
 # ── Fixtures ────────────────────────────────────────────────────────
 
 @pytest.fixture
@@ -1094,6 +1117,13 @@ class TestIsValidColumnName:
     def test_rejects_statement_keyword(self):
         assert not _is_valid_column_name("Let vLastReloadYear = year(now())")
         assert not _is_valid_column_name("SELECT foo")
+        assert not _is_valid_column_name("ORDER BY Customer")
+        assert not _is_valid_column_name("GROUP BY Customer")
+
+    def test_accepts_order_and_group_business_fields(self):
+        assert _is_valid_column_name("Order Number")
+        assert _is_valid_column_name("Order Date Header")
+        assert _is_valid_column_name("Group Name")
 
     def test_rejects_semicolon(self):
         assert not _is_valid_column_name("Cost; DROP")

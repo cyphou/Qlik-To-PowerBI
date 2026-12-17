@@ -204,10 +204,15 @@ def _install_theme(report_dir, theme):
     resource_dir = report_dir / 'StaticResources' / 'RegisteredResources'
     resource_dir.mkdir(parents=True, exist_ok=True)
     (resource_dir / filename).write_text(json.dumps(payload, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
-    report.setdefault('resourcePackages', []).append({
+    packages = report.setdefault('resourcePackages', [])
+    packages = [package for package in packages
+                if not (package.get('name') == 'RegisteredResources'
+                        and package.get('type') == 'RegisteredResources')]
+    packages.append({
         'name': 'RegisteredResources', 'type': 'RegisteredResources',
         'items': [{'name': filename, 'path': filename, 'type': 'CustomTheme'}],
     })
+    report['resourcePackages'] = packages
     base_theme = report.get('themeCollection', {}).get('baseTheme', {})
     report.setdefault('themeCollection', {})['customTheme'] = {
         'name': filename,

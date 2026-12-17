@@ -59,6 +59,10 @@ from qlik_export.m_query_builder import (
 from powerbi_import.m_validator import validate_m_query
 
 
+class RLSConversionError(ValueError):
+    """A source security predicate cannot be converted without losing restrictions."""
+
+
 # ════════════════════════════════════════════════════════════════════
 #  SOURCE DERIVATION PREFIX CLEANING
 #  Secondary defense against source internal field names leaking
@@ -148,14 +152,17 @@ def _inject_date_part_columns(table: dict, columns: list) -> None:
     date_col_name = date_cols[0].get("name", "")
     if not date_col_name:
         return
+    escaped_date_col_name = date_col_name.replace('"', '""')
 
     steps_to_inject: list[tuple[str, str]] = []
     for part_name, m_func, _dax_type, m_type in _DATE_PARTS:
         if part_name in existing_names:
             continue  # source already has this column
+        step_name = f'#"Added {part_name}"'
         steps_to_inject.append(
-            (f'Added {part_name}',
-             f'Table.AddColumn(#"{{prev}}", "{part_name}", each {m_func}([{date_col_name}]), {m_type})')
+            (step_name,
+             f'    {step_name} = Table.AddColumn(__PREV__, "{part_name}", '
+             f'each {m_func}([#"{escaped_date_col_name}"]), {m_type})')
         )
         table["columns"].append({
             "name": part_name,
@@ -517,6 +524,23 @@ def generate_tmdl(datasources, report_name, extra_objects, output_dir,
     # Step 3: Compute and return stats
     tables = model.get('model', {}).get('tables', [])
     rels = model.get('model', {}).get('relationships', [])
+    source_uniqueness = _source_uniqueness_map(datasources)
+    cardinality_evidence = []
+    for rel in rels:
+        from_key = (rel.get('fromTable', ''), rel.get('fromColumn', ''))
+        to_key = (rel.get('toTable', ''), rel.get('toColumn', ''))
+        if from_key not in source_uniqueness and to_key not in source_uniqueness:
+            continue
+        cardinality_evidence.append({
+            'from_table': from_key[0], 'from_column': from_key[1],
+            'to_table': to_key[0], 'to_column': to_key[1],
+            'from_source_unique_nonblank': source_uniqueness.get(from_key),
+            'to_source_unique_nonblank': source_uniqueness.get(to_key),
+            'from_cardinality': rel.get('fromCardinality', 'many'),
+            'to_cardinality': rel.get('toCardinality', 'one'),
+            'active': rel.get('isActive', True),
+            'filter_direction': rel.get('crossFilteringBehavior', 'oneDirection'),
+        })
     stats = {
         'tables': len(tables),
         'columns': sum(len(t.get('columns', [])) for t in tables),
@@ -526,6 +550,7 @@ def generate_tmdl(datasources, report_name, extra_objects, output_dir,
         'roles': len(model.get('model', {}).get('roles', [])),
         'relationship_report': model.get('_relationship_report', {}),
         'measure_renames': model.get('_measure_renames', {}),
+        'source_cardinality_evidence': cardinality_evidence,
     }
     return stats
 
@@ -772,6 +797,7 @@ def _build_semantic_model(datasources, report_name="Report", extra_objects=None,
         'param_values': param_values,
         'ds_column_table_map': ds_column_table_map,
         'datasource_table_map': datasource_table_map,
+        'field_value_orders': extra_objects.get('_field_value_orders'),
     }
 
     # Phase 3: Create tables
@@ -918,7 +944,8 @@ def _build_semantic_model(datasources, report_name="Report", extra_objects=None,
                                       main_table_name, column_table_map)
 
     # Phase 10: Infer missing relationships from cross-table DAX references
-    _infer_cross_table_relationships(model)
+    if not extra_objects.get('_disable_inferred_relationships', False):
+        _infer_cross_table_relationships(model)
 
     # Phase 10a: Remove source relationships whose endpoints do not exist in
     # the final table metadata. Bridge generation must never copy an orphan
@@ -1022,11 +1049,13 @@ def _resolve_measure_column_collisions(model):
     # Column names across the whole model (case-insensitive — Power BI is
     # case-insensitive for identifier collisions).
     all_columns_ci = set()
+    column_tables = {}
     for t in tables:
         for c in t.get("columns", []):
             cn = c.get("name", "")
             if cn:
                 all_columns_ci.add(cn.lower())
+                column_tables.setdefault(cn.casefold(), set()).add(t.get("name", ""))
 
     # Measure names across the whole model (case-insensitive).
     all_measures_ci = set()
@@ -1074,6 +1103,15 @@ def _resolve_measure_column_collisions(model):
     # a quote and therefore excluded by the negative lookbehind.
     def _rewrite(expr):
         for old, new in rename_map.items():
+            owners = column_tables.get(old.casefold(), set())
+            if len(owners) == 1 and next(iter(owners)):
+                owner = next(iter(owners)).replace("'", "''")
+                column_arg = (r"(\b(?:SUM|AVERAGE|MIN|MAX|COUNT|COUNTA|"
+                              r"DISTINCTCOUNT|DISTINCTCOUNTNOBLANK|COUNTBLANK)\s*\(\s*)"
+                              r"\[" + re.escape(old) + r"\](\s*\))")
+                expr = re.sub(column_arg, lambda match: (
+                    match.group(1) + "'" + owner + "'[" + old + "]" + match.group(2)
+                ), expr, flags=re.IGNORECASE)
             pattern = r"(?<![\w'])\[" + re.escape(old) + r"\]"
             expr = re.sub(pattern, f"[{new}]", expr)
         return expr
@@ -1504,18 +1542,27 @@ def _build_table(table, connection, calculations, columns_metadata, dax_context=
         if re.search(r'\bMAKEPOINT\b', formula, re.IGNORECASE):
             continue
 
+        conversion_column_table_map = column_table_map
+        if re.search(r'=\s*\{\s*"\*"\s*\}', formula):
+            conversion_column_table_map = dict(column_table_map)
+            conversion_column_table_map.update({
+                column['name']: table_name for column in result_table.get('columns', [])
+                if column.get('name')
+            })
+
         dax_formula = convert_formula_to_dax(
             formula,
             column_name=calc_name,
             table_name=table_name,
             calc_map=dax_context.get('calc_map'),
             param_map=dax_context.get('param_map'),
-            column_table_map=column_table_map,
+            column_table_map=conversion_column_table_map,
             measure_names=dax_context.get('measure_names'),
             is_calc_column=is_calc_col,
             param_values=param_values,
             calc_datatype=datatype,
-            partition_fields=calc.get('table_calc_partitioning')
+            partition_fields=calc.get('table_calc_partitioning'),
+            field_value_orders=dax_context.get('field_value_orders'),
         )
 
         if is_calc_col:
@@ -1824,6 +1871,16 @@ def _infer_cross_table_relationships(model):
                 connected_pairs.add((t2, t1))
 
 
+def _source_uniqueness_map(datasources):
+    return {
+        (table.get('name', ''), column.get('name', '')): column['sourceIsUnique']
+        for datasource in datasources
+        for table in datasource.get('tables', [])
+        for column in table.get('columns', [])
+        if isinstance(column.get('sourceIsUnique'), bool)
+    }
+
+
 def _detect_many_to_many(model, datasources):
     """Determine cardinality for each relationship using multi-signal analysis.
 
@@ -1843,6 +1900,7 @@ def _detect_many_to_many(model, datasources):
     """
     # Build column-uniqueness map from model tables and datasource metadata
     unique_columns = _build_unique_column_set(model, datasources)
+    source_uniqueness = _source_uniqueness_map(datasources)
 
     # Detect synthetic key tables ($Syn, $SyntheticKey, etc.)
     syn_tables = set()
@@ -1879,11 +1937,33 @@ def _detect_many_to_many(model, datasources):
 
         from_unique = (from_table, from_col) in unique_columns
         to_unique = (to_table, to_col) in unique_columns
+        from_evidence = source_uniqueness.get((from_table, from_col))
+        to_evidence = source_uniqueness.get((to_table, to_col))
+        if from_evidence is not None:
+            from_unique = from_evidence
+        if to_evidence is not None:
+            to_unique = to_evidence
+
+        # A calendar date key remains the unique side even when the calendar
+        # has more columns than a compact fact/summary table.
+        date_dimension_keys = {
+            (table.get('name', ''), column.get('name', ''))
+            for table in model.get('model', {}).get('tables', [])
+            for column in table.get('columns', [])
+            if column.get('isKey')
+            and str(column.get('dataCategory', '')).lower() == 'datetime'
+        }
+        from_is_date_dimension = (from_table, from_col) in date_dimension_keys
+        to_is_date_dimension = (to_table, to_col) in date_dimension_keys
+        if from_is_date_dimension or to_is_date_dimension:
+            from_unique = from_is_date_dimension
+            to_unique = to_is_date_dimension
 
         # Fact-table tiebreaker: when both sides have ID-suffixed columns
         # (both detected as "unique"), the table with MORE columns is likely
         # the fact table where the column is a foreign key (not truly unique).
-        if from_unique and to_unique:
+        if (from_unique and to_unique and from_evidence is None and to_evidence is None
+            and not (from_is_date_dimension or to_is_date_dimension)):
             from_count = table_col_count.get(from_table, 0)
             to_count = table_col_count.get(to_table, 0)
             if from_count > to_count:
@@ -1905,10 +1985,11 @@ def _detect_many_to_many(model, datasources):
             print(f"  ✓  {from_table}.{from_col} → {to_table}.{to_col}: "
                   f"manyToOne (lookup table)")
         elif from_unique:
-            # oneToMany — reverse direction
-            _set_cardinality(rel, 'one', 'many')
-            print(f"  ⚠️  {from_table}.{from_col} → {to_table}.{to_col}: "
-                  f"oneToMany (from-side is key)")
+            rel['fromTable'], rel['toTable'] = to_table, from_table
+            rel['fromColumn'], rel['toColumn'] = to_col, from_col
+            _set_cardinality(rel, 'many', 'one')
+            print(f"  ✓  {to_table}.{to_col} → {from_table}.{from_col}: "
+                "manyToOne (source direction normalized)")
         else:
             # manyToMany — neither side detected as unique
             _set_cardinality(rel, 'many', 'many')
@@ -2553,7 +2634,7 @@ def _replace_related_with_lookupvalue(expr, m2m_tables):
 def _fix_relationship_type_mismatches(model):
     """
     Fix type mismatches between relationship key columns.
-    Aligns the toColumn ('one' side) to the fromColumn ('many' side) type.
+    Preserve text keys; otherwise align the toColumn to the fromColumn type.
     """
     tables = {t.get('name', ''): t for t in model['model']['tables']}
 
@@ -2590,30 +2671,36 @@ def _fix_relationship_type_mismatches(model):
         if from_type == to_type:
             continue
 
+        if to_type.lower() == 'string' and from_type.lower() != 'string':
+            target_table, target_col, target_name = from_table, from_col, from_col_name
+            desired_type = to_type
+        else:
+            target_table, target_col, target_name = to_table, to_col, to_col_name
+            desired_type = from_type
+
         print(f"  \u26a0\ufe0f  Type mismatch: {rel.get('fromTable')}.{from_col_name} ({from_type}) "
-              f"-> {rel.get('toTable')}.{to_col_name} ({to_type}). Aligning to {from_type}.")
+              f"-> {rel.get('toTable')}.{to_col_name} ({to_type}). Aligning to {desired_type}.")
 
-        old_type = to_type
-        to_col['dataType'] = from_type
+        old_type = target_col.get('dataType', 'string')
+        target_col['dataType'] = desired_type
 
-        if from_type.lower() == 'string':
-            to_col['summarizeBy'] = 'none'
-            if 'formatString' in to_col:
-                del to_col['formatString']
+        if desired_type.lower() == 'string':
+            target_col['summarizeBy'] = 'none'
+            target_col.pop('formatString', None)
 
         old_m_type = pbi_to_m.get(old_type, '')
-        new_m_type = pbi_to_m.get(from_type, '')
+        new_m_type = pbi_to_m.get(desired_type, '')
         if old_m_type and new_m_type:
-            for partition in to_table.get('partitions', []):
+            for partition in target_table.get('partitions', []):
                 source = partition.get('source', {})
                 if isinstance(source, dict) and 'expression' in source:
                     expr = source['expression']
-                    old_pattern = f'"{to_col_name}", {old_m_type}'
-                    new_pattern = f'"{to_col_name}", {new_m_type}'
+                    old_pattern = f'"{target_name}", {old_m_type}'
+                    new_pattern = f'"{target_name}", {new_m_type}'
                     if old_pattern in expr:
                         source['expression'] = expr.replace(old_pattern, new_pattern)
         else:
-            print(f"    \u26a0\ufe0f  Cannot map M types for {to_col_name}: {repr(old_type)} / {repr(from_type)}")
+            print(f"    \u26a0\ufe0f  Cannot map M types for {target_name}: {repr(old_type)} / {repr(desired_type)}")
 
 
 def _map_semantic_role_to_category(semantic_role, col_name=''):
@@ -3292,6 +3379,15 @@ def _create_rls_roles(model, user_filters, main_table_name, column_table_map):
             omit_fields = uf.get('omit_fields', [])
             reduce_values = uf.get('reduce_values', [])
 
+            if omit_fields:
+                raise RLSConversionError(
+                    f"Cannot safely convert security filter {filter_name!r}: "
+                    "Qlik OMIT requires verified object-level security")
+            if reduce_values:
+                raise RLSConversionError(
+                    f"Cannot safely convert security filter {filter_name!r}: "
+                    "Qlik REDUCTION values are not mapped to a verified model field")
+
             table_name = column_table_map.get(column, main_table_name)
 
             col_clean = column
@@ -3400,7 +3496,16 @@ def _create_rls_roles(model, user_filters, main_table_name, column_table_map):
             functions_used = uf.get('functions_used', [])
             ismemberof_groups = uf.get('ismemberof_groups', [])
 
-            if ismemberof_groups:
+            if ismemberof_groups or re.search(r'\bISMEMBEROF\s*\(', str(formula), re.IGNORECASE):
+                group_match = re.fullmatch(
+                    r'''ISMEMBEROF\s*\(\s*(?P<quote>["'])(?P<group>[^"']+)(?P=quote)\s*\)''',
+                    str(formula).strip(), re.IGNORECASE)
+                if (not group_match or
+                        (ismemberof_groups and ismemberof_groups != [group_match.group('group')])):
+                    raise RLSConversionError(
+                        f"Cannot safely convert RLS predicate {calc_name!r}: group membership "
+                        "is combined with another condition or its group identity is ambiguous")
+                ismemberof_groups = [group_match.group('group')]
                 for group in ismemberof_groups:
                     role_name = _unique_role_name(group, role_names)
                     role_names.add(role_name)
@@ -3990,8 +4095,8 @@ def generate_theme_json(theme_data=None):
     theme = {
         "name": "Qlik Migration Theme",
         "dataColors": colors,
-        "background": "#FFFFFF",
-        "foreground": "#252423",
+        "background": theme_data.get('background', '#FFFFFF') if theme_data else '#FFFFFF',
+        "foreground": theme_data.get('foreground', '#252423') if theme_data else '#252423',
         "tableAccent": colors[0] if colors else "#4E79A7",
         "textClasses": {
             "callout": {
@@ -4450,6 +4555,11 @@ def _write_relationships_tmdl(def_dir, relationships):
     lines = []
 
     for rel in relationships:
+        if rel.get('fromCardinality') == 'one' and rel.get('toCardinality') == 'many':
+            rel = dict(rel)
+            rel['fromTable'], rel['toTable'] = rel.get('toTable'), rel.get('fromTable')
+            rel['fromColumn'], rel['toColumn'] = rel.get('toColumn'), rel.get('fromColumn')
+            rel['fromCardinality'], rel['toCardinality'] = 'many', 'one'
         rel_id = rel.get('name', str(uuid.uuid4()))
         try:
             uuid.UUID(rel_id)
@@ -4644,8 +4754,7 @@ def _write_column(lines, column):
         _write_column_properties(lines, column)
 
         source_col = column.get('sourceColumn', col_name)
-        source_col_quoted = _quote_name(source_col) if re.search(r'[^a-zA-Z0-9_]', source_col) else source_col
-        lines.append(f"\t\tsourceColumn: {source_col_quoted}")
+        lines.append(f"\t\tsourceColumn: {source_col}")
         _write_column_flags(lines, column)
 
 

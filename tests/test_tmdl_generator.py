@@ -290,6 +290,8 @@ def test_quoted_names():
         tmdl = (out / "Quote.SemanticModel" / "definition" / "tables" / "Sales Data.tmdl").read_text("utf-8")
         assert "table 'Sales Data'" in tmdl
         assert "column 'First Name'" in tmdl
+        assert "sourceColumn: First Name" in tmdl
+        assert "sourceColumn: 'First Name'" not in tmdl
         assert "measure 'Total Amount'" in tmdl
 
 

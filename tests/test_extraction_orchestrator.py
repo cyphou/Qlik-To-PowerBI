@@ -383,6 +383,75 @@ class TestBinaryLoadResolutionHelpers:
 
 
 class TestBinaryVisualBindings:
+    def test_map_single_layer_exposes_its_dimension(self):
+        prop = {"gaLayers": [{"qHyperCubeDef": {"qDimensions": [
+            {"qDef": {"qFieldDefs": ["State"], "qFieldLabels": ["State"]}}]}}]}
+        dimensions = ExtractionOrchestrator._extract_binary_hypercube_dimensions(prop)
+        assert dimensions[0]["field"] == "State"
+
+    def test_map_multiple_layers_do_not_guess_a_dimension(self):
+        layer = {"qHyperCubeDef": {"qDimensions": [{"qDef": {"qFieldDefs": ["State"]}}]}}
+        assert ExtractionOrchestrator._extract_binary_hypercube_dimensions(
+            {"gaLayers": [layer, layer]}) == []
+
+    def test_inherited_master_visual_supplies_empty_hypercube(self):
+        payload = {"qRoot": {
+            "qProperty": {"qInfo": {"qId": "sheet-1"},
+                          "cells": [{"name": "viz-1", "type": "table"}]},
+            "qChildren": [{"qProperty": {"qInfo": {"qId": "viz-1"},
+                "qExtendsId": "master-1", "qHyperCubeDef": {"qDimensions": [], "qMeasures": []}}}],
+        }}
+        master = {"qProperty": {"title": "Sales", "qHyperCubeDef": {
+            "qDimensions": [{"qLibraryId": "dim-1", "qDef": {}}],
+            "qMeasures": [{"qLibraryId": "measure-1", "qDef": {}}]}}}
+        sheet, visuals = ExtractionOrchestrator()._normalize_binary_sheet(payload, {"master-1": master})
+        ExtractionOrchestrator._resolve_binary_visual_library_items(
+            visuals, [{"id": "dim-1", "field": "Customer", "name": "Customer"}],
+            [{"id": "measure-1", "name": "Sales", "expression": "Sum(Amount)"}])
+        assert sheet['cells'][0]['title'] == 'Sales'
+        assert visuals[0]['dimensions'][0]['field'] == 'Customer'
+        assert visuals[0]['measures'][0]['expression'] == 'Sum(Amount)'
+
+    def test_filterpane_resolves_nested_library_dimension(self):
+        payload = {"qRoot": {
+            "qProperty": {"qInfo": {"qId": "sheet-1"},
+                          "cells": [{"name": "filter-1", "type": "filterpane"}]},
+            "qChildren": [{"qProperty": {"qInfo": {"qId": "filter-1"}}, "qChildren": [{
+                "qProperty": {"qListObjectDef": {"qLibraryId": "dim-1", "qDef": {
+                    "qFieldDefs": [], "title": "Sales Rep"}}}}]}],
+        }}
+        sheet, visuals = ExtractionOrchestrator()._normalize_binary_sheet(payload)
+        ExtractionOrchestrator._resolve_binary_visual_library_items(
+            visuals, [{"id": "dim-1", "field": "Sales Rep Name", "name": "Sales Rep",
+                       "label": "Sales Rep"}], [])
+        assert visuals[0]["dimensions"][0]["field"] == "Sales Rep Name"
+        assert sheet["cells"][0]["dimensions"][0]["field"] == "Sales Rep Name"
+
+    def test_direct_listbox_preserves_its_field(self):
+        dimensions = ExtractionOrchestrator._extract_binary_list_dimensions({
+            'qProperty': {'qListObjectDef': {'qDef': {
+                'qFieldDefs': ['CustomerID'], 'qFieldLabels': ['Customer'],
+            }}},
+        })
+        assert dimensions == [{'field': 'CustomerID', 'name': 'CustomerID',
+                               'label': 'Customer', 'libraryId': ''}]
+
+    def test_binary_sheet_marks_bounds_that_match_the_qlik_grid(self):
+        percentage = {'x': 25, 'y': 50, 'width': 75, 'height': 50}
+        pixel = {'x': 320, 'y': 360, 'width': 960, 'height': 360}
+        payload = {'qRoot': {'qProperty': {
+            'qInfo': {'qId': 'sheet'}, 'columns': 24, 'rows': 12,
+            'cells': [
+                {'name': 'percent', 'col': 6, 'row': 6, 'colspan': 18, 'rowspan': 6,
+                 'bounds': percentage},
+                {'name': 'pixels', 'col': 6, 'row': 6, 'colspan': 18, 'rowspan': 6,
+                 'bounds': pixel},
+            ],
+        }}}
+        _, visuals = ExtractionOrchestrator()._normalize_binary_sheet(payload)
+        assert visuals[0]['position'] == {**percentage, 'unit': 'percent'}
+        assert visuals[1]['position'] == pixel
+
     def test_filterpane_uses_nested_listbox_field(self):
         payload = {
             "qRoot": {

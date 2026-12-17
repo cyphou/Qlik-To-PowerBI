@@ -11,9 +11,11 @@ import json
 import os
 import shutil
 import tempfile
+import unittest
 import pytest
 
 from powerbi_import.pbip_generator import PowerBIProjectGenerator
+from powerbi_import.tmdl_generator import RLSConversionError
 
 
 # ── Fixtures ──────────────────────────────────────────────────────
@@ -28,6 +30,12 @@ def tmp_dir():
 @pytest.fixture
 def generator(tmp_dir):
     return PowerBIProjectGenerator(output_dir=tmp_dir)
+
+
+@pytest.mark.parametrize('visual_type', ['pageNavigator', 'actionButton'])
+def test_navigation_controls_do_not_receive_chart_formatting(generator, visual_type):
+    objects = generator._build_visual_objects('Control', {'fields': []}, visual_type)
+    assert set(objects) == {'title'}
 
 
 def test_unbound_card_emits_explicit_placeholder(generator, tmp_dir):
@@ -91,6 +99,21 @@ def _minimal_objects():
         "relationships": [],
         "roles": [],
     }
+
+
+class TestRLSConversionPropagation(unittest.TestCase):
+
+    def test_create_tmdl_model_propagates_unsafe_rls_conversion(self):
+        objects = _minimal_objects()
+        objects['user_filters'] = [{
+            'type': 'calculated_security',
+            'name': 'RestrictedSales',
+            'formula': 'ISMEMBEROF("Sales") AND [Region] = "West"',
+        }]
+        with tempfile.TemporaryDirectory() as output_dir:
+            generator = PowerBIProjectGenerator(output_dir=output_dir)
+            with self.assertRaisesRegex(RLSConversionError, 'RestrictedSales'):
+                generator.create_tmdl_model(output_dir, 'TestReport', objects)
 
 
 def _multi_table_objects():

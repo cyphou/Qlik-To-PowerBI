@@ -240,6 +240,8 @@ class PowerBIProjectGenerator:
             'user_filters': converted_objects.get('user_filters', []),
             '_datasources': converted_objects.get('datasources', []),
             '_bridge_tables': converted_objects.get('_bridge_tables', 'none'),
+            '_field_value_orders': converted_objects.get('_field_value_orders'),
+            '_disable_inferred_relationships': converted_objects.get('_disable_inferred_relationships', False),
         }
         
         try:
@@ -258,6 +260,14 @@ class PowerBIProjectGenerator:
             # Capture measure renames (measure/column collision fix) so the
             # report generator can update stale visual bindings.
             self._measure_renames = stats.get('measure_renames', {}) or {}
+            evidence = stats.get('source_cardinality_evidence', [])
+            if evidence:
+                _write_json(os.path.join(os.path.dirname(sm_dir), 'relationship_cardinality_evidence.json'), {
+                    'source': 'Qlik Engine loaded snapshot',
+                    'warning': ('Cardinality is based on source uniqueness; CSV field order and '
+                                'Power BI filter equivalence require independent validation.'),
+                    'relationships': evidence,
+                })
 
             print(f"  \u2713 TMDL model created with:")
             print(f"    - {stats['tables']} tables")
@@ -278,6 +288,8 @@ class PowerBIProjectGenerator:
             if rel_report.get('bridgeTables', 0):
                 print(f"    - {rel_report['bridgeTables']} bridge table relationship(s)")
             
+        except tmdl_generator.RLSConversionError:
+            raise
         except Exception as e:
             print(f"  \u26a0 Error during TMDL generation: {e}")
             import traceback
@@ -984,6 +996,14 @@ class PowerBIProjectGenerator:
                         },
                         "transparency": bg_img.get('transparency', 0),
                     }
+                bg_color = db.get('backgroundColor') or db.get('formatting', {}).get('background_color')
+                if bg_color:
+                    page_json.setdefault("background", {})["color"] = {
+                        "solid": {"color": _L(f"'{bg_color}'")}
+                    }
+                    page_json["background"]["transparency"] = db.get(
+                        'formatting', {}).get('background_transparency',
+                        page_json["background"].get('transparency', 0))
                 
                 _write_json(os.path.join(page_dir, 'page.json'), page_json)
                 
@@ -1073,6 +1093,22 @@ class PowerBIProjectGenerator:
                 "height": 720,
                 "width": 1280
             }
+            fallback_dashboard = dashboards[0] if dashboards else {}
+            fallback_image = fallback_dashboard.get('backgroundImage', {})
+            if isinstance(fallback_image, dict) and fallback_image.get('url'):
+                page_json['background'] = {
+                    'image': {
+                        'url': fallback_image['url'],
+                        'name': 'BackgroundImage',
+                    },
+                    'transparency': fallback_image.get('transparency', 0),
+                }
+            fallback_color = (fallback_dashboard.get('backgroundColor') or
+                              fallback_dashboard.get('formatting', {}).get('background_color'))
+            if fallback_color:
+                page_json.setdefault('background', {})['color'] = {
+                    'solid': {'color': _L(f"'{fallback_color}'")}
+                }
             _write_json(os.path.join(page_dir, 'page.json'), page_json)
             
             visuals_dir = os.path.join(page_dir, 'visuals')
@@ -1491,7 +1527,7 @@ class PowerBIProjectGenerator:
         
         visual_type = ws_data.get('chart_type', 'clusteredBarChart')
         
-        if visual_type in ('filledMap', 'map'):
+        if visual_type in ('filledMap', 'map', 'azureMap'):
             if dim_fields:
                 query_state["Category"] = self._make_projection(dim_fields[0])
             if mea_fields:
@@ -1665,6 +1701,7 @@ class PowerBIProjectGenerator:
         return {
             "field": field_ref,
             "queryRef": f"{entity}.{prop}",
+            "nativeQueryRef": prop,
             "active": True
         }
     
@@ -1710,6 +1747,7 @@ class PowerBIProjectGenerator:
                 }
             },
             "queryRef": f"{entity}.{prop}",
+            "nativeQueryRef": prop,
             "active": True
         }
     
@@ -1983,7 +2021,7 @@ class PowerBIProjectGenerator:
             }
         }]
         
-        if not ws_data:
+        if not ws_data or visual_type in ('pageNavigator', 'actionButton'):
             return objects
         
         formatting = ws_data.get('formatting', {})
@@ -2488,6 +2526,12 @@ class PowerBIProjectGenerator:
             pbi_fmt = self._convert_number_format(fmt_info)
             if pbi_fmt and "labels" in objects:
                 objects["labels"][0]["properties"]["labelDisplayUnits"] = _L(f"'{pbi_fmt}'")
+
+        if visual_type in ('card', 'cardVisual', 'multiRowCard', 'tableEx', 'table', 'matrix', 'pivotTable',
+                           'pieChart', 'donutChart', 'azureMap', 'map', 'filledMap',
+                           'shapeMap', 'treemap', 'gauge', 'kpi', 'slicer'):
+            objects.pop('categoryAxis', None)
+            objects.pop('valueAxis', None)
 
         return objects
     

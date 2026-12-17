@@ -1,4 +1,7 @@
 import json
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -28,7 +31,8 @@ def test_partial_filter_style_does_not_inject_hcm_defaults():
         assert set(card['properties']) == {'foregroundColor'}
 
 
-def test_generic_engine_builds_a_new_pbip_from_any_model_plan(tmp_path):
+@pytest.fixture
+def sales_inputs(tmp_path):
     source = tmp_path / 'Sales'
     semantic = source / 'Sales.SemanticModel' / 'definition'
     tables = semantic / 'tables'
@@ -78,7 +82,11 @@ def test_generic_engine_builds_a_new_pbip_from_any_model_plan(tmp_path):
             ],
         }],
     }), encoding='utf-8')
+    return source, plan
 
+
+def test_generic_engine_builds_a_new_pbip_from_any_model_plan(tmp_path, sales_inputs):
+    source, plan = sales_inputs
     destination = tmp_path / 'output' / 'Sales'
     manifest = build(source, destination, plan)
     assert len(manifest['visuals']) == 3
@@ -99,3 +107,34 @@ def test_generic_engine_builds_a_new_pbip_from_any_model_plan(tmp_path):
                 if json.loads(path.read_text())['visual']['visualType'] == 'cardVisual')
     assert card['visual']['visualContainerObjects']['background'][0]['properties']['color']['solid']['color']['expr']['Literal']['Value'] == "'#123456'"
     assert card['visual']['objects']['value'][0]['properties']['fontColor']['solid']['color']['expr']['Literal']['Value'] == "'#FFFFFF'"
+
+
+def test_migrate_cli_runs_a_separate_sales_reconstruction(tmp_path, sales_inputs):
+    source, plan = sales_inputs
+    input_path = tmp_path / 'Sales.json'
+    input_path.write_text(json.dumps({
+        'app_metadata': {'name': 'Sales'},
+        'datasources': [{'tableName': 'Sales', 'connectionType': 'csv',
+                         'columns': [{'name': 'Region'}, {'name': 'Revenue', 'dataType': 'number'}]}],
+        'sheets': [{'id': 'page', 'title': 'Revenue'}],
+        'visualizations': [{'id': 'chart', 'sheetId': 'page', 'type': 'barchart',
+                            'title': 'Revenue by Region', 'dimensions': [{'field': 'Region'}],
+                            'measures': [{'name': 'Total Revenue', 'expression': 'Sum(Revenue)'}]}],
+        'measures': [{'name': 'Total Revenue', 'expression': 'Sum(Revenue)'}],
+    }), encoding='utf-8')
+    output = tmp_path / 'migration'
+    repo = Path(__file__).resolve().parents[1]
+    intermediate = repo / 'qlik_export' / 'app_metadata.json'
+    previous_content = intermediate.read_bytes() if intermediate.exists() else None
+    result = subprocess.run([
+        sys.executable, str(repo / 'migrate.py'), str(input_path), '--output-dir', str(output),
+        '--reconstruction-base', str(source), '--reconstruction-plan', str(plan),
+        '--no-ensure-open', '--no-compare',
+    ], cwd=repo, capture_output=True, text=True, encoding='utf-8', errors='replace', check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (output / 'Sales' / 'Sales.pbip').is_file()
+    final = output / 'reconstructed' / 'Sales'
+    manifest = json.loads((final / 'reconstruction_manifest.json').read_text(encoding='utf-8'))
+    assert len(manifest['visuals']) == 3
+    assert manifest['ai_used'] is False
+    assert (intermediate.read_bytes() if intermediate.exists() else None) == previous_content

@@ -49,9 +49,7 @@ def map_qlik_to_m_type(qlik_type: str) -> str:
 
 def _m_escape(name: str) -> str:
     """Escape a column/table name for use in M code."""
-    if any(c in name for c in ' .-+/\\(){}[]#@!'):
-        return f'"{name}"'
-    return f'"{name}"'
+    return '"' + name.replace('"', '""') + '"'
 
 
 def _build_type_step(columns: List[Dict], prev_step: str = "Source") -> str:
@@ -97,13 +95,17 @@ def _gen_m_excel(ds: Dict) -> str:
 
 def _gen_m_csv(ds: Dict) -> str:
     """Generate M query for CSV/text source."""
-    path = ds.get("connection", {}).get("path", ds.get("path", "C:\\Data\\file.csv"))
-    delimiter = ds.get("connection", {}).get("delimiter", ",")
+    connection = ds.get("connection", {})
+    path = connection.get("path", ds.get("path", "C:\\Data\\file.csv"))
+    delimiter = connection.get("delimiter", ",")
+    quote_style = connection.get("quoteStyle", "None")
+    if quote_style not in ("None", "Csv"):
+        raise ValueError('CSV quoteStyle must be None or Csv')
     columns = ds.get("columns", [])
 
     lines = [
         "let",
-        f'    Source = Csv.Document(File.Contents("{path}"), [Delimiter="{delimiter}", Encoding=65001, QuoteStyle=QuoteStyle.None]),',
+        f'    Source = Csv.Document(File.Contents({_m_escape(path)}), [Delimiter={_m_escape(delimiter)}, Encoding=65001, QuoteStyle=QuoteStyle.{quote_style}]),',
         '    PromotedHeaders = Table.PromoteHeaders(Source, [PromoteAllScalars=true]),',
     ]
     type_step = _build_type_step(columns, "PromotedHeaders")
@@ -360,7 +362,7 @@ def _gen_m_sharepoint(ds: Dict) -> str:
         f'    Source = SharePoint.Files("{site_url}", [ApiVersion = 15]),',
         f'    File = Source{{[Name="{file_path.split("/")[-1]}"]}}[Content],',
         '    Workbook = Excel.Workbook(File, true),',
-        '    Sheet = Workbook{{[Item="Sheet1",Kind="Sheet"]}}[Data]',
+        '    Sheet = Workbook{[Item="Sheet1",Kind="Sheet"]}[Data]',
         "in",
         "    Sheet",
     ])
@@ -760,7 +762,7 @@ def _gen_m_sample(ds: Dict) -> str:
         return "\n".join([
             "let",
             f'    // TODO: Configure data source for table "{table}"',
-            '    Source = #table(type table [__SyntheticKey = Int64.Type], {}),',
+            '    Source = #table(type table [__SyntheticKey = number], {}),',
             '    #"Base Type" = Table.TransformColumnTypes(Source, {{"__SyntheticKey", Int64.Type}})',
             "in",
             '    #"Base Type"',

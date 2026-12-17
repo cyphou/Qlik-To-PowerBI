@@ -251,6 +251,13 @@ class ExtractionOrchestrator:
         qvf_types_found = set()
         master_measures: List[Dict[str, Any]] = []
         master_dimensions: List[Dict[str, Any]] = []
+        master_visuals = {
+            root.get("qProperty", {}).get("qInfo", {}).get("qId"): root
+            for payload in payloads if isinstance(payload, dict)
+            for root in [payload.get("qRoot", {})]
+            if root.get("qProperty", {}).get("qInfo", {}).get("qType") == "masterobject"
+            and root.get("qProperty", {}).get("qInfo", {}).get("qId")
+        }
 
         for payload in payloads:
             if not isinstance(payload, dict):
@@ -283,7 +290,7 @@ class ExtractionOrchestrator:
                 continue
 
             if q_type == "sheet":
-                sheet, visuals = self._normalize_binary_sheet(payload)
+                sheet, visuals = self._normalize_binary_sheet(payload, master_visuals)
                 qvf_data["sheets"].append(sheet)
                 qvf_data["visualizations"].extend(visuals)
                 qvf_types_found.add("sheet")
@@ -496,7 +503,8 @@ class ExtractionOrchestrator:
             "associations": associations,
         }
 
-    def _normalize_binary_sheet(self, payload: Dict[str, Any]):
+    def _normalize_binary_sheet(self, payload: Dict[str, Any],
+                                master_visuals: Optional[Dict[str, Any]] = None):
         """Normalize a decoded sheet payload into sheet + visual objects."""
         qroot = payload.get("qRoot", {})
         qprop = qroot.get("qProperty", {})
@@ -521,12 +529,26 @@ class ExtractionOrchestrator:
                 "gridResolution": qprop.get("gridResolution"),
             },
         }
+        # Preserve generic sheet-level visual properties for the adapter:
+        # exports vary in whether these live directly on qProperty or in a
+        # nested properties/style object.
+        for key in ('properties', 'style', 'background', 'backgroundImage',
+                    'background_image', 'font', 'theme'):
+            if key in qprop:
+                sheet[key] = qprop[key]
         visuals = []
 
         for idx, cell in enumerate(qprop.get("cells", [])):
             vis_id = cell.get("name", cell.get("id", f"{sheet_id}_vis_{idx}"))
             child_node = child_map.get(vis_id, {})
             child_prop = child_node.get("qProperty", {})
+            master = (master_visuals or {}).get(child_prop.get("qExtendsId"), {})
+            master_prop = master.get("qProperty", {})
+            if master_prop:
+                instance_cube = child_prop.get("qHyperCubeDef", {})
+                child_prop = {**master_prop, **child_prop}
+                if not instance_cube.get("qDimensions") and not instance_cube.get("qMeasures"):
+                    child_prop["qHyperCubeDef"] = master_prop.get("qHyperCubeDef", {})
             dimensions = self._extract_binary_hypercube_dimensions(child_prop)
             if not dimensions:
                 dimensions = self._extract_binary_list_dimensions(child_node)
@@ -576,6 +598,11 @@ class ExtractionOrchestrator:
     def _extract_binary_hypercube_dimensions(child_prop: Dict[str, Any]) -> List[Dict[str, Any]]:
         dims = []
         hypercube = child_prop.get("qHyperCubeDef", {})
+        if not hypercube.get("qDimensions"):
+            layers = [layer for layer in child_prop.get("gaLayers", [])
+                      if isinstance(layer, dict) and layer.get("qHyperCubeDef", {}).get("qDimensions")]
+            if len(layers) == 1:
+                hypercube = layers[0]["qHyperCubeDef"]
         for dim in hypercube.get("qDimensions", []):
             qdef = dim.get("qDef", {})
             fields = qdef.get("qFieldDefs", [])
@@ -896,6 +923,7 @@ class ExtractionOrchestrator:
                 ds["columns"].append({
                     "name": col.get("name", col.get("qName", "")),
                     "dataType": col.get("dataType", col.get("qType", "text")),
+                    "dataTypeSource": "source" if col.get("dataType") or col.get("qType") else "inferred",
                     "label": col.get("label", col.get("qName", "")),
                 })
             result.append(ds)

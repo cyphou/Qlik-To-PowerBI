@@ -179,6 +179,34 @@ class TestTooltipExtraction:
         assert ws.get('tooltips') is None or len(ws.get('tooltips', [])) == 0
 
 
+class TestVisualStyleExtraction:
+    def test_generic_visual_background_and_font_are_preserved(self):
+        result = adapt_qlik_for_generation(_qlik_data(visualizations=[{
+            'name': 'Chart', 'type': 'barchart',
+            'settings': {
+                'background': {'color': '#112233'},
+                'font': {'fontFamily': 'Source Sans Pro', 'fontSize': '14px',
+                         'color': {'color': '#ffffff'}},
+            },
+        }]))
+        formatting = result['worksheets'][0]['formatting']
+        assert formatting['background_color'] == '#112233'
+        assert formatting['font'] == {
+            'family': 'Source Sans Pro', 'size': '14px', 'color': '#ffffff'
+        }
+
+    def test_generic_sheet_background_and_theme(self):
+        result = adapt_qlik_for_generation(_qlik_data(
+            sheets=[{'id': 's1', 'title': 'Overview',
+                     'properties': {'background': {'color': '#102030'},
+                                    'font': {'fontFamily': 'Aptos'}}}],
+            app_metadata={'theme': {'colors': ['#abcdef'], 'foreground': '#123456'}},
+        ))
+        assert result['dashboards'][0]['backgroundColor'] == '#102030'
+        assert result['dashboards'][0]['theme']['colors'] == ['#abcdef', '#102030']
+        assert result['dashboards'][0]['theme']['font_family'] == 'Aptos'
+
+
 # ═══════════════════════════════════════════════════════════════
 #  3c — Icon Set Conditional Formatting
 # ═══════════════════════════════════════════════════════════════
@@ -427,6 +455,34 @@ class TestBackgroundImageGeneration:
                     assert page['background']['image']['url'] == 'https://example.com/bg.png'
                     found_bg = True
         assert found_bg
+
+    def test_page_preserves_background_image_and_color(self, tmp_path):
+        gen = PowerBIProjectGenerator(str(tmp_path))
+        co = {
+            'datasources': [], 'worksheets': [],
+            'dashboards': [{
+                'name': 'Styled', 'size': {'width': 1280, 'height': 720},
+                'objects': [],
+                'backgroundImage': {'url': 'https://example.com/bg.png'},
+                'backgroundColor': '#112233',
+            }],
+            'calculations': [], 'parameters': [], 'filters': [],
+            'stories': [], 'actions': [], 'sets': [], 'groups': [],
+            'bins': [], 'hierarchies': [], 'sort_orders': [], 'aliases': {},
+            'custom_sql': [], 'user_filters': [],
+        }
+        report_dir = gen.create_report_structure(str(tmp_path), 'BgColorTest', co)
+        pages_root = os.path.join(report_dir, 'definition', 'pages')
+        pages = []
+        for name in os.listdir(pages_root):
+            page_dir = os.path.join(pages_root, name)
+            if not os.path.isdir(page_dir):
+                continue
+            with open(os.path.join(page_dir, 'page.json'), encoding='utf-8') as f:
+                pages.append(json.load(f))
+        page = next(page for page in pages if 'background' in page)
+        assert page['background']['image']['url'] == 'https://example.com/bg.png'
+        assert page['background']['color']['solid']['color']['expr']['Literal']['Value'] == "'#112233'"
 
     def test_no_background_no_property(self, tmp_path):
         gen = PowerBIProjectGenerator(str(tmp_path))

@@ -197,6 +197,8 @@ class TestGenerateMQueryConnectors:
     def test_sharepoint(self):
         q = self._assert_valid_m(generate_m_query(self._ds("sharepoint")))
         assert "SharePoint" in q
+        assert 'Workbook{[Item="Sheet1",Kind="Sheet"]}[Data]' in q
+        assert 'Workbook{{[Item="Sheet1"' not in q
 
     def test_odbc(self):
         q = self._assert_valid_m(generate_m_query(self._ds("odbc")))
@@ -273,6 +275,15 @@ class TestSchemaSplitting:
 # ═══════════════════════════════════════════════════════════════
 
 class TestColumnTypeSteps:
+    def test_csv_quoted_fields_and_m_identifiers_are_escaped(self):
+        ds = {'connectionType': 'csv', 'tableName': 'T',
+              'connection': {'path': 'C:/data/"sample".csv', 'quoteStyle': 'Csv'},
+              'columns': [{'name': 'Customer "Name"', 'dataType': 'text'}]}
+        query = generate_m_query(ds)
+        assert 'File.Contents("C:/data/""sample"".csv")' in query
+        assert 'QuoteStyle=QuoteStyle.Csv' in query
+        assert '"Customer ""Name"""' in query
+
     def test_columns_produce_type_step(self):
         ds = {"connectionType": "excel", "tableName": "T",
               "connection": {"path": "test.xlsx"},

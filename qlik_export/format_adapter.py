@@ -64,7 +64,7 @@ _QLIK_CHART_TYPE_MAP = {
     'pivottable': 'pivotTable',
     'kpi': 'cardVisual',
     'gauge': 'gauge',
-    'map': 'map',
+    'map': 'azureMap',
     'treemap': 'treemap',
     'waterfallchart': 'waterfallChart',
     'waterfall': 'waterfallChart',
@@ -115,8 +115,8 @@ _QLIK_CHART_TYPE_MAP = {
     'sunburst': 'sunburst',
     'decompositiontree': 'decompositionTree',
     'treemap': 'treemap',
-    'choropleth': 'filledMap',
-    'polygon': 'filledMap',
+    'choropleth': 'azureMap',
+    'polygon': 'azureMap',
     'shapemap': 'shapeMap',
     'geojson': 'shapeMap',
     'geodata': 'shapeMap',
@@ -129,7 +129,7 @@ _QLIK_CHART_TYPE_MAP = {
 
 # Statement keywords that indicate a leaked/malformed column name.
 _STATEMENT_TOKENS = re.compile(
-    r'^(let|set|load|select|from|where|group|order|store|drop|call|sub|'
+    r'^(let|set|load|select|from|where|group\s+by|order\s+by|store|drop|call|sub|'
     r'trace|if|for|next|exit|section)\b',
     re.IGNORECASE,
 )
@@ -227,12 +227,10 @@ def adapt_qlik_for_generation(qlik_data: Dict[str, Any]) -> Dict[str, Any]:
     parameters    = _adapt_parameters(qlik_variables)
     stories       = _adapt_stories(qlik_bookmarks)
     custom_sql    = _adapt_custom_sql(qlik_loadscript)
-    # 3.1 — Inject theme colors from app_metadata into the first dashboard
-    theme_colors = qlik_app_meta.get('theme', {}).get('colors', [])
-    if not theme_colors:
-        theme_colors = qlik_app_meta.get('colors', [])
-    if theme_colors and dashboards:
-        dashboards[0].setdefault('theme', {})['colors'] = theme_colors
+    # 3.1 — Preserve app/sheet visual language in a generic theme contract.
+    theme_data = _extract_theme_data(qlik_app_meta, qlik_sheets, qlik_visuals)
+    if theme_data and dashboards:
+        dashboards[0]['theme'] = theme_data
 
     # 3.2 — Promote variables that hold expressions to measures.
     # Two signals mark an expression variable (vs a constant parameter):
@@ -354,7 +352,7 @@ def _adapt_datasources(
         }
         # Forward standard keys
         for key in ('server', 'database', 'schema', 'path', 'filename',
-                     'host', 'port', 'connectionString', 'url'):
+                     'host', 'port', 'connectionString', 'url', 'delimiter', 'quoteStyle'):
             if raw_conn.get(key):
                 connection[key] = raw_conn[key]
 
@@ -376,7 +374,7 @@ def _adapt_datasources(
                         or col.get('type', '')
                         or 'string').lower()
             # Infer type from column name when source has no explicit type
-            if col_type in ('string', 'text'):
+            if col_type in ('string', 'text') and col.get('dataTypeSource') != 'source':
                 col_type = _infer_column_datatype(col_name)
             columns.append({
                 'name': col_name,
@@ -961,6 +959,9 @@ def _adapt_worksheets(
             'sort_orders': _extract_sort_orders(viz),
             'subtitle': viz.get('subtitle', ''),
         }
+        formatting = _extract_formatting(viz)
+        if formatting:
+            worksheet['formatting'] = formatting
 
         settings = viz.get('settings', {})
         color = settings.get('color', {}) if isinstance(settings, dict) else {}
@@ -1246,6 +1247,11 @@ def _adapt_dashboards(
             'size': {'width': width, 'height': height},
             'objects': objects,
         }
+        sheet_formatting = _extract_formatting(sheet)
+        if sheet_formatting:
+            db_entry['formatting'] = sheet_formatting
+            if sheet_formatting.get('background_color'):
+                db_entry['backgroundColor'] = sheet_formatting['background_color']
         if bg_image and isinstance(bg_image, dict) and bg_image.get('url'):
             db_entry['backgroundImage'] = {
                 'url': bg_image['url'],
@@ -1255,6 +1261,104 @@ def _adapt_dashboards(
         dashboards.append(db_entry)
 
     return dashboards
+
+
+def _color_value(value: Any) -> str:
+    """Return a usable color from common Qlik color representations."""
+    if isinstance(value, str):
+        value = value.strip()
+        return value if re.fullmatch(r'#[0-9a-fA-F]{3,8}', value) else ''
+    if isinstance(value, dict):
+        for key in ('color', 'qColor', 'paletteColor', 'defaultColor'):
+            candidate = _color_value(value.get(key))
+            if candidate:
+                return candidate
+    return ''
+
+
+def _extract_formatting(source: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalize Qlik style metadata without depending on a specific app."""
+    if not isinstance(source, dict):
+        return {}
+    props = source.get('properties', source.get('settings', source))
+    if not isinstance(props, dict):
+        return {}
+    result: Dict[str, Any] = {}
+
+    background = props.get('background', props.get('bgColor', {}))
+    background_color = _color_value(background)
+    if background_color:
+        result['background_color'] = background_color
+    pane = props.get('pane', {})
+    pane_color = _color_value(pane.get('background-color')) if isinstance(pane, dict) else ''
+    if pane_color:
+        result['pane'] = {'background-color': pane_color}
+
+    font = props.get('font', props.get('textStyle', {}))
+    if isinstance(font, dict):
+        font_result = {}
+        family = font.get('fontFamily', font.get('family', font.get('fontFace', '')))
+        size = font.get('fontSize', font.get('size', ''))
+        color = _color_value(font.get('color', font.get('fontColor', {})))
+        if family:
+            font_result['family'] = str(family)
+        if size not in ('', None):
+            font_result['size'] = size
+        if color:
+            font_result['color'] = color
+        if font_result:
+            result['font'] = font_result
+
+    for source_key, target_key in (('header', 'header_style'),
+                                   ('columnHeaders', 'header_style'),
+                                   ('worksheet', 'worksheet_style')):
+        style = props.get(source_key)
+        if isinstance(style, dict):
+            normalized = {}
+            color = _color_value(style.get('color', style.get('fontColor', {})))
+            band = _color_value(style.get('bandColor', style.get('band-color', {})))
+            if color:
+                normalized['font-color'] = color
+            if band:
+                normalized['band-color'] = band
+            if style.get('fontSize', style.get('font-size')) is not None:
+                normalized['font-size'] = style.get('fontSize', style.get('font-size'))
+            if style.get('fontWeight', style.get('font-weight')):
+                normalized['font-weight'] = style.get('fontWeight', style.get('font-weight'))
+            if normalized:
+                result[target_key] = normalized
+                break
+    return result
+
+
+def _extract_theme_data(app_meta: Dict[str, Any], sheets: List[Dict], visuals: List[Dict]) -> Dict[str, Any]:
+    """Build a theme from explicit metadata, with generic visual fallbacks."""
+    theme = app_meta.get('theme', {}) if isinstance(app_meta, dict) else {}
+    if not isinstance(theme, dict):
+        theme = {}
+    colors = theme.get('colors', app_meta.get('colors', []) if isinstance(app_meta, dict) else [])
+    if not isinstance(colors, list):
+        colors = []
+    font_family = theme.get('font_family', theme.get('fontFamily', ''))
+    background = _color_value(theme.get('background', theme.get('backgroundColor', {})))
+    foreground = _color_value(theme.get('foreground', theme.get('foregroundColor', {})))
+    for item in list(sheets) + list(visuals):
+        formatting = _extract_formatting(item)
+        color = formatting.get('background_color')
+        if color and color not in colors:
+            colors.append(color)
+        if not font_family:
+            font_family = formatting.get('font', {}).get('family', '')
+    result = {}
+    if colors:
+        result['colors'] = colors
+    if font_family:
+        result['font_family'] = font_family
+    if background:
+        result['background'] = background
+    if foreground:
+        result['foreground'] = foreground
+    return result
 
 
 # ── Navigation actions (drillTo, goToSheet, URL) ───────────────────

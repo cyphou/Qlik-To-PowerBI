@@ -145,6 +145,7 @@ _stats = MigrationStats()
 # Scoped to the public entry point; absent on the legacy path.
 _evidence_context: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar('migration_evidence', default=None)
 _final_check_context: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar('final_project_check', default=None)
+_planned_intermediate: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar('planned_intermediate', default=None)
 _batch_evidence_lock = threading.Lock()
 
 
@@ -155,6 +156,8 @@ def _intermediate_dir():
     state = _final_check_context.get()
     if state is not None and state.get('intermediate_dir'):
         return state['intermediate_dir']
+    if _planned_intermediate.get():
+        return _planned_intermediate.get()
     return os.path.join(os.path.dirname(__file__), 'qlik_export')
 
 
@@ -518,7 +521,8 @@ def run_extraction(qlik_file, binary_source=None, binary_source_dirs=None):
 def run_generation(report_name=None, output_dir=None, calendar_start=None,
                    calendar_end=None, culture=None, model_mode='import',
                    output_format='pbip', paginated=False, sample_data=None,
-                   bridge_tables='none'):
+                   bridge_tables='none', source_uniqueness=None, field_value_orders=None,
+                   source_datasources=None):
     """Generate Power BI project (.pbip) from extracted Qlik data.
 
     Loads the intermediate JSON from ``qlik_export/``, transforms to
@@ -539,7 +543,7 @@ def run_generation(report_name=None, output_dir=None, calendar_start=None,
 
     if output_format == 'fabric':
         try:
-            from powerbi_import.fabric_project_generator import generate_fabric_project
+            from powerbi_import.fabric_project_generator import FabricProjectGenerator
             from qlik_export.format_adapter import adapt_qlik_for_generation
             from qlik_export.extraction_orchestrator import ExtractionOrchestrator
 
@@ -549,7 +553,7 @@ def run_generation(report_name=None, output_dir=None, calendar_start=None,
 
             fabric_out = output_dir or os.path.join('artifacts', 'fabric_projects')
             name = report_name or 'FabricProject'
-            result = generate_fabric_project(adapted, name, fabric_out)
+            result = FabricProjectGenerator(output_dir=fabric_out).generate_project(name, adapted)
 
             print(f"\n\u2713 Fabric project generated: {result.get('output_dir', fabric_out)}")
             for artifact_type, count in result.get('artifacts', {}).items():
@@ -568,12 +572,18 @@ def run_generation(report_name=None, output_dir=None, calendar_start=None,
         final_state = _final_check_context.get()
         importer = (PowerBIImporter(source_dir=_intermediate_dir())
             if ((state is not None and state.get('intermediate_dir')) or
-                (final_state is not None and final_state.get('intermediate_dir'))) else PowerBIImporter())
+                (final_state is not None and final_state.get('intermediate_dir')) or
+                _planned_intermediate.get()) else PowerBIImporter())
+        profile_options = {'source_uniqueness': source_uniqueness} if source_uniqueness is not None else {}
+        if field_value_orders:
+            profile_options['field_value_orders'] = field_value_orders
+        if source_datasources is not None:
+            profile_options['source_datasources'] = source_datasources
         importer.import_all(generate_pbip=True, report_name=report_name, output_dir=output_dir,
                             calendar_start=calendar_start, calendar_end=calendar_end,
                             culture=culture, model_mode=model_mode,
                             output_format=output_format, sample_data=sample_data,
-                            bridge_tables=bridge_tables)
+                    bridge_tables=bridge_tables, **profile_options)
 
         # Collect generation stats from the output
         base_dir = output_dir or os.path.join('artifacts', 'powerbi_projects', 'migrated')
@@ -629,6 +639,273 @@ def run_generation(report_name=None, output_dir=None, calendar_start=None,
 
 
 # ── Step 3: Migration Report ────────────────────────────────────────
+
+def analyze_qlik_engine_field_order(source_file, output_dir, *, sample_rows=100,
+                                    max_domain_values=100000, pair_evidence=False, max_pair_rows=100000):
+    from pathlib import Path
+    from qlik_export.qvf_engine_export import QlikEngineClient, _file_sha256, analyze_loaded_field_orders
+
+    source = Path(source_file).resolve(strict=True)
+    metadata = _load_json(os.path.join(_intermediate_dir(), 'app_metadata.json'))
+    if not isinstance(metadata, dict) or not metadata.get('modified_date') or not metadata.get('name'):
+        raise ValueError('Extracted app title and reload time are required for Engine field-order analysis')
+    before_hash = _file_sha256(source)
+    with QlikEngineClient('ws://localhost:4848/app/', 'http://localhost:4848', timeout=60) as client:
+        analysis = analyze_loaded_field_orders(
+            client, source.name, sample_rows, max_domain_values,
+            expected_reload=metadata['modified_date'], use_pair_evidence=pair_evidence,
+            max_pair_rows=max_pair_rows,
+        )
+    if str(analysis.get('app_title', '')).casefold() != str(metadata['name']).casefold():
+        raise ValueError('Loaded Qlik app title does not match the extracted source')
+    if _file_sha256(source) != before_hash:
+        raise ValueError('Qlik source file changed during field-order analysis')
+    analysis['source_qvf_sha256'] = before_hash
+    output = Path(output_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    report_path = output / 'qlik_engine_order_candidates.json'
+    with report_path.open('x', encoding='utf-8') as handle:
+        json.dump(analysis, handle, indent=2, ensure_ascii=False)
+    return {'report': str(report_path), 'tables': len(analysis['tables']),
+            'candidate_tables': sum(table.get('status') == 'candidate' for table in analysis['tables']),
+            'verified': False}
+
+
+def get_qlik_engine_source_uniqueness(source_file, column_aliases=None):
+    """Get non-null uniqueness evidence for fields in the loaded Qlik state."""
+    from qlik_export.qvf_engine_export import QlikEngineClient
+
+    metadata = _load_json(os.path.join(_intermediate_dir(), 'app_metadata.json'))
+    if not isinstance(metadata, dict):
+        raise ValueError('Qlik extraction metadata is unavailable')
+    profiles = {}
+    with QlikEngineClient('ws://localhost:4848/app/', 'http://localhost:4848', timeout=60) as client:
+        document = client.open_doc(os.path.basename(source_file))
+        layout = client.request(document, 'GetAppLayout').get('qLayout', {})
+        expected_reload = metadata.get('modified_date')
+        if (not expected_reload or layout.get('qLastReloadTime') != expected_reload
+                or str(layout.get('qTitle', '')).casefold() != str(metadata.get('name', '')).casefold()):
+            raise ValueError('Loaded Qlik app identity or reload time does not match the extracted QVF')
+        for table in client.get_tables(document):
+            table_name = table['qName']
+            for field in table.get('qFields', []):
+                name = field.get('qName')
+                if not name:
+                    continue
+                if field.get('qPresent') is not True:
+                    profiles[(table_name, name)] = False
+                    continue
+                rows = field.get('qnRows')
+                nonnull = field.get('qnNonNulls')
+                distinct = field.get('qnPresentDistinctValues')
+                if all(isinstance(value, int) and not isinstance(value, bool)
+                       for value in (rows, nonnull, distinct)) and rows > 0:
+                    profiles[(table_name, name)] = nonnull == rows and distinct == rows
+    for table_name, aliases in (column_aliases or {}).items():
+        for target, source in aliases.items():
+            profiles[(table_name, target)] = profiles.get((table_name, source), False)
+    return profiles
+
+
+def _export_qlik_engine_csv(source_file, export_dir, *, order_candidates=None,
+                            recover_long_text=False, dual_policy='reject'):
+    from qlik_export.dax_converter import find_field_value_fields
+    from qlik_export.qvf_engine_export import (
+        QlikEngineClient, _ordered_data_fields, capture_field_value_order, export_loaded_app,
+        column_orders_from_candidates, count_default_state_selections,
+    )
+
+    def collect_fields(value):
+        if isinstance(value, str):
+            return find_field_value_fields(value)
+        if isinstance(value, list):
+            return set().union(*(collect_fields(item) for item in value))
+        if isinstance(value, dict):
+            return set().union(*(collect_fields(item) for item in value.values()))
+        return set()
+
+    fields = set()
+    for filename in ('variables.json', 'measures.json', 'visualizations.json', 'dimensions.json', 'master_items.json'):
+        fields.update(collect_fields(_load_json(os.path.join(_intermediate_dir(), filename))))
+    datasources = _load_json(os.path.join(_intermediate_dir(), 'datasources.json'))
+    metadata = _load_json(os.path.join(_intermediate_dir(), 'app_metadata.json'))
+    if not isinstance(datasources, list) or not isinstance(metadata, dict):
+        raise ValueError('Qlik extraction metadata is unavailable')
+    candidates = {item.get('tableName'): [column.get('name') for column in item.get('columns', [])]
+                  for item in datasources if isinstance(item, dict)}
+    with QlikEngineClient('ws://localhost:4848/app/', 'http://localhost:4848', timeout=60) as client:
+        document = client.open_doc(os.path.basename(source_file))
+        layout = client.request(document, 'GetAppLayout').get('qLayout', {})
+        expected_reload = metadata.get('modified_date')
+        if (not expected_reload or layout.get('qLastReloadTime') != expected_reload
+                or str(layout.get('qTitle', '')).casefold() != str(metadata.get('name', '')).casefold()):
+            raise ValueError('Loaded Qlik app identity or reload time does not match the extracted QVF')
+        tables = client.get_tables(document)
+        candidate_bytes = None
+        analysis = None
+        if order_candidates:
+            import hashlib
+            from pathlib import Path
+            candidate_bytes = Path(order_candidates).read_bytes()
+            analysis = json.loads(candidate_bytes.decode('utf-8-sig'))
+            if analysis.get('source_qvf_sha256'):
+                from qlik_export.qvf_engine_export import _file_sha256
+                if _file_sha256(Path(source_file)) != analysis['source_qvf_sha256']:
+                    raise ValueError('Column-order candidates do not match the Qlik source file hash')
+            if analysis.get('pair_analysis_enabled') and count_default_state_selections(client, document):
+                raise ValueError('Candidate-based export requires no active selections in the default Qlik state')
+            orders = column_orders_from_candidates(analysis, os.path.basename(source_file), layout, tables)
+        else:
+            orders = {}
+            for table in tables:
+                name = table['qName']
+                present = {field['qName'] for field in table.get('qFields', []) if field.get('qPresent') is True}
+                order = [field for field in candidates.get(name, []) if field in present]
+                _ordered_data_fields(table, order)
+                orders[name] = order
+        field_value_orders = {}
+        capture_errors = {}
+        for field in sorted(fields):
+            try:
+                field_value_orders[field] = capture_field_value_order(client, document, field)
+            except (ValueError, RuntimeError) as exc:
+                capture_errors[field] = str(exc)
+                logger.warning('Qlik FieldValue snapshot unavailable for %s: %s', field, exc)
+        export_options = {'column_orders': orders}
+        if recover_long_text:
+            export_options['recover_long_text'] = True
+        if dual_policy != 'reject':
+            export_options['dual_policy'] = dual_policy
+        manifest = export_loaded_app(client, os.path.basename(source_file), export_dir, **export_options)
+        final_layout = client.request(document, 'GetAppLayout').get('qLayout', {})
+        if (final_layout.get('qTitle') != layout.get('qTitle')
+                or final_layout.get('qLastReloadTime') != layout.get('qLastReloadTime')):
+            raise ValueError('Loaded Qlik app changed while exporting data')
+        if analysis and analysis.get('pair_analysis_enabled') and count_default_state_selections(client, document):
+            raise ValueError('Qlik selections changed during candidate-based export')
+        if candidate_bytes is not None:
+            manifest['column_order_candidates'] = {
+                'sha256': hashlib.sha256(candidate_bytes).hexdigest(), 'status': 'unverified',
+                'warning': 'Candidate orders require independent verification before data is used.',
+            }
+        manifest['field_value_orders'] = field_value_orders
+        manifest['field_value_capture_errors'] = capture_errors
+        (export_dir / 'manifest.json').write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding='utf-8')
+    incomplete = [table['name'] for table in manifest['tables'] if not table.get('all_rows_exported')]
+    if incomplete:
+        raise ValueError('Incomplete Qlik Engine export: ' + ', '.join(incomplete))
+    return manifest
+
+
+def prepare_qlik_engine_csv(source_file, report_name, output_dir=None, column_aliases=None,
+                            *, order_candidates=None, recover_long_text=False, dual_policy='reject',
+                            allow_unverified_field_order=False, allow_oversized_text=False):
+    from pathlib import Path
+    from scripts.wire_qvf_engine_data import reconcile_csv_uniqueness
+
+    project_dir = Path(_find_project_dir(report_name, output_dir))
+    if project_dir.exists():
+        raise ValueError('Qlik Engine CSV migration requires a new project output directory')
+    profiles = get_qlik_engine_source_uniqueness(source_file, column_aliases)
+    export_dir = project_dir / 'qlik_engine_export'
+    options = {}
+    if order_candidates:
+        options['order_candidates'] = order_candidates
+    if recover_long_text:
+        options['recover_long_text'] = True
+    if dual_policy != 'reject':
+        options['dual_policy'] = dual_policy
+    manifest = _export_qlik_engine_csv(source_file, export_dir, **options)
+    conflicts = reconcile_csv_uniqueness(export_dir, manifest, profiles)
+    for table_name, aliases in (column_aliases or {}).items():
+        for target, source in aliases.items():
+            profiles[(table_name, target)] = profiles.get((table_name, source), False)
+    prepared = {'source_uniqueness': profiles, 'csv_uniqueness_conflicts': conflicts,
+            'field_value_orders': manifest.get('field_value_orders', {}),
+            'field_value_capture_errors': manifest.get('field_value_capture_errors', {})}
+    extracted_datasources = _load_json(os.path.join(_intermediate_dir(), 'datasources.json'))
+    if manifest.get('tables') and extracted_datasources == []:
+        if column_aliases:
+            raise ValueError('Column aliases are not supported for direct Engine CSV sources')
+        from qlik_export.qvf_engine_export import engine_manifest_to_datasources
+        prepared['source_datasources'] = engine_manifest_to_datasources(
+            manifest, export_dir, allow_unverified_field_order=allow_unverified_field_order,
+            allow_oversized_text=allow_oversized_text)
+        prepared['engine_manifest'] = manifest
+    return prepared
+
+
+def run_qlik_engine_csv(source_file, report_name, output_dir=None, column_aliases=None, prepared=None,
+                        *, allow_unverified_field_order=False, allow_oversized_text=False):
+    """Wire exported Qlik CSVs into a generated PBIP."""
+    from pathlib import Path
+    from scripts.wire_qvf_engine_data import wire_project
+
+    project_dir = Path(_find_project_dir(report_name, output_dir))
+    export_dir = project_dir / 'qlik_engine_export'
+    if not project_dir.is_dir():
+        raise ValueError('Generated project missing')
+    if prepared is not None and prepared.get('source_datasources') is not None:
+        manifest = prepared['engine_manifest']
+        unverified = [table['name'] for table in manifest['tables']
+                      if table.get('field_order_verified') is not True]
+        if unverified and not allow_unverified_field_order:
+            raise ValueError('Qlik Engine field order has not been independently verified: ' + ', '.join(unverified))
+        if manifest.get('has_potentially_truncated_text'):
+            raise ValueError('Qlik Engine export contains potentially truncated text')
+        oversized = [table['name'] for table in manifest['tables'] if table.get('powerbi_oversized_text_cells')]
+        if oversized and not allow_oversized_text:
+            raise ValueError('Qlik Engine text exceeds the Power BI text limit: ' + ', '.join(oversized))
+        result = {
+            'mode': 'direct_engine_csv', 'pbip_dir': str(project_dir),
+            'source_export_dir': str(export_dir), 'table_count': len(manifest['tables']),
+            'tables': [{'table': table['name'], 'rows': table['row_count_exported'],
+                        'blank_filled_columns': [], 'column_aliases': {}}
+                       for table in manifest['tables']],
+            'unverified_field_order_tables': unverified,
+            'field_order_source': ('sampled_engine_candidates' if manifest.get('column_order_candidates')
+                                   else 'source_metadata_candidate'),
+            'source_associations': manifest.get('source_associations'),
+            'source_associations_status': manifest.get('source_associations_status', 'not_captured'),
+            'powerbi_oversized_text_tables': oversized,
+            'csv_uniqueness_conflicts': prepared['csv_uniqueness_conflicts'],
+            'field_value_orders': prepared.get('field_value_orders', {}),
+            'field_value_capture_errors': prepared.get('field_value_capture_errors', {}),
+            'warning': ('CSV field order, Qlik dual values, relationships, filter propagation and value parity '
+                        'require independent verification. Source CSV paths remain inside the Engine export directory.'),
+        }
+        (project_dir / 'qvf_engine_wiring_manifest.json').write_text(
+            json.dumps(result, indent=2, ensure_ascii=False), encoding='utf-8')
+        return result
+    if prepared is None:
+        if export_dir.exists():
+            raise ValueError('Qlik Engine export directory already exists')
+        _export_qlik_engine_csv(source_file, export_dir)
+    options = {'allow_unverified_field_order': allow_unverified_field_order}
+    if allow_oversized_text:
+        options['allow_oversized_text'] = True
+    result = wire_project(export_dir, project_dir, column_aliases, **options)
+    if prepared is not None:
+        result['csv_uniqueness_conflicts'] = prepared['csv_uniqueness_conflicts']
+        result['field_value_orders'] = prepared.get('field_value_orders', {})
+        result['field_value_capture_errors'] = prepared.get('field_value_capture_errors', {})
+        (project_dir / 'qvf_engine_wiring_manifest.json').write_text(
+            json.dumps(result, indent=2, ensure_ascii=False), encoding='utf-8')
+    return result
+
+
+def _parse_qlik_column_aliases(specs):
+    aliases = {}
+    for spec in specs or []:
+        target, separator, source = spec.partition('=')
+        table, dot, column = target.partition('.')
+        if not separator or not dot or not table or not column or not source:
+            raise ValueError('Column alias must have the form TABLE.TARGET=SOURCE')
+        if column in aliases.setdefault(table, {}):
+            raise ValueError(f'Duplicate column alias: {table}.{column}')
+        aliases[table][column] = source
+    return aliases
+
 
 def run_migration_report(report_name, output_dir=None):
     """Generate a structured migration report with per-item fidelity tracking.
@@ -711,6 +988,89 @@ def run_migration_report(report_name, output_dir=None):
                       if not v.get('name', '').startswith('$')]
             if params:
                 report.add_parameters(params)
+
+        wiring_path = os.path.join(_find_project_dir(report_name, output_dir),
+                                   'qvf_engine_wiring_manifest.json')
+        wiring = _load_json(wiring_path)
+        if isinstance(wiring, dict) and isinstance(wiring.get('tables'), list):
+            unverified = set(wiring.get('unverified_field_order_tables', []))
+            for table in wiring['tables']:
+                if not isinstance(table, dict):
+                    continue
+                name = str(table.get('table', 'Unknown'))
+                missing = table.get('blank_filled_columns', [])
+                aliases = table.get('column_aliases', {})
+                order_note = ('unverified Engine-domain candidate'
+                          if wiring.get('field_order_source') == 'sampled_engine_candidates'
+                          else 'unverified LOAD candidate') if name in unverified else 'reported verified'
+                note = (f"Qlik Engine CSV (loaded snapshot, no Qlik reload): {table.get('rows', 0)} rows; "
+                    f"field order {order_note}; "
+                        f"blank-filled columns: {', '.join(missing) if missing else 'none'}; "
+                        f"aliases: {', '.join(f'{key} <- {value}' for key, value in aliases.items()) if aliases else 'none'}; "
+                        "Power BI refresh and value equivalence not verified")
+                report.add_item('data_snapshot', name, report.APPROXIMATE, note=note)
+            for association in wiring.get('source_associations') or []:
+                fields = association.get('fields', [])
+                tables = association.get('tables', [])
+                note = 'Qlik association metadata captured for tables ' + ', '.join(tables)
+                note += '; not automatically translated to Power BI relationships. '
+                note += 'Cardinality and filter propagation require independent verification.'
+                report.add_item('relationship', ', '.join(fields), report.APPROXIMATE, note=note)
+            for table_name in wiring.get('powerbi_oversized_text_tables', []):
+                report.add_item('data_quality', table_name, report.UNSUPPORTED,
+                                note='Text exceeding the Power BI model limit may be truncated; validate or externalize it.')
+            for conflict in wiring.get('csv_uniqueness_conflicts', []):
+                name = f"{conflict['table']}.{conflict['column']}"
+                note = (f"Qlik-unique field has {conflict['blank_rows']} blank rows and "
+                        f"{conflict['duplicate_rows']} case-insensitive duplicate rows in CSV; "
+                        "Power BI may merge source values. Validate data and filter semantics")
+                report.add_item('data_quality', name, report.UNSUPPORTED, note=note)
+            for field, values in wiring.get('field_value_orders', {}).items():
+                dual = any(value.get('number') is not None for value in values)
+                note = (f"Qlik FieldValue snapshot: {len(values)} values; "
+                        "text-only literal indices use the captured reload state, not live Qlik order. "
+                        "Dual numeric values are not automatically substituted" if dual else
+                        f"Qlik FieldValue snapshot: {len(values)} text values; literal indices use "
+                        "the captured reload state, not live Qlik order")
+                report.add_item('calculation', f'FieldValue({field})', report.APPROXIMATE, note=note)
+            for field, error in wiring.get('field_value_capture_errors', {}).items():
+                report.add_item('calculation', f'FieldValue({field})', report.UNSUPPORTED,
+                                note=f'Qlik value-order capture failed: {error}')
+
+        cardinality_path = os.path.join(_find_project_dir(report_name, output_dir),
+                                       'relationship_cardinality_evidence.json')
+        cardinality = _load_json(cardinality_path)
+        if isinstance(cardinality, dict) and isinstance(cardinality.get('relationships'), list):
+            for rel in cardinality['relationships']:
+                name = (f"{rel['from_table']}.{rel['from_column']} -> "
+                        f"{rel['to_table']}.{rel['to_column']}")
+                note = (f"Qlik Engine cardinality: {rel['from_cardinality']} to {rel['to_cardinality']}; "
+                        f"Qlik and CSV one-side candidates: {rel['from_source_unique_nonblank']} / "
+                        f"{rel['to_source_unique_nonblank']}; active: {rel['active']}; "
+                        f"filter direction: {rel['filter_direction']}. "
+                        "CSV field order and filter equivalence require independent verification")
+                report.add_item('relationship', name, report.APPROXIMATE, note=note)
+
+        runtime_path = os.path.join(_find_project_dir(report_name, output_dir), 'runtime_evidence.json')
+        runtime = _load_json(runtime_path)
+        desktop_open = runtime.get('open', {}) if isinstance(runtime, dict) else {}
+        if isinstance(desktop_open, dict) and desktop_open.get('status') == 'failed':
+            report.add_item('runtime_validation', 'Power BI Desktop opening', report.UNSUPPORTED,
+                            note=f"Opening failed. {desktop_open.get('detail', '')}")
+        refresh = runtime.get('refresh', {}) if isinstance(runtime, dict) else {}
+        refresh_status = refresh.get('status', 'not_run') if isinstance(refresh, dict) else 'not_run'
+        refresh_note = refresh.get('detail', '') if isinstance(refresh, dict) else ''
+        if refresh_status == 'succeeded':
+            report.add_item('runtime_validation', 'Power BI refresh', report.APPROXIMATE,
+                            note=f'Refresh succeeded; value equivalence is not proven. {refresh_note}')
+        elif refresh_status == 'failed':
+            report.add_item('runtime_validation', 'Power BI refresh', report.UNSUPPORTED,
+                            note=f'Refresh failed. {refresh_note}')
+        else:
+            report.add_item('runtime_validation', 'Power BI refresh', report.SKIPPED,
+                            note=refresh_note or 'Refresh was not verified.')
+        report.add_item('runtime_validation', 'Qlik / Power BI value equivalence', report.SKIPPED,
+                        note='No independent value-level comparison has been verified.')
 
         # Save report
         reports_dir = output_dir or os.path.join('artifacts', 'powerbi_projects', 'reports')
@@ -1000,6 +1360,51 @@ def export_power_query_folder(report_name, output_dir=None):
         'folder': pq_dir,
         'query_files': copied,
     }
+
+
+def export_dax_objects(report_name, output_dir=None):
+    """Export generated measures and calculated columns as individual DAX files."""
+    import hashlib
+    from pathlib import Path
+    from powerbi_import.powerbi_internal_lineage import _parse_tmdl_table
+
+    project_dir = Path(_find_project_dir(report_name, output_dir))
+    definition_dir = _find_semantic_model_definition_dir(str(project_dir))
+    if not definition_dir:
+        return None
+    tables_dir = Path(definition_dir) / 'tables'
+    if not tables_dir.is_dir():
+        return None
+    target = project_dir / 'dax'
+    if target.exists():
+        raise FileExistsError(f'DAX export already exists: {target}')
+
+    objects = []
+    for path in sorted(tables_dir.glob('*.tmdl')):
+        table = _parse_tmdl_table(path, project_dir)
+        for kind, entries in (('measure', table['measures']), ('calculated_column', table['columns'])):
+            for entry in entries:
+                expression = entry.get('expression')
+                if not expression:
+                    continue
+                if expression.startswith('```') and expression.endswith('```'):
+                    expression = expression[3:-3].strip()
+                identity = f"{table['name']}\0{kind}\0{entry['name']}\0{entry['path']}\0{entry['line']}"
+                digest = hashlib.sha256(identity.encode('utf-8')).hexdigest()[:12]
+                label = re.sub(r'[^A-Za-z0-9._-]+', '_', f"{table['name']}_{entry['name']}").strip('._')[:80]
+                filename = f'{label or "expression"}_{digest}.dax'
+                objects.append({'table': table['name'], 'name': entry['name'], 'kind': kind,
+                                'source': entry['path'], 'line': entry['line'],
+                                'file': filename, 'expression': expression})
+
+    target.mkdir()
+    for item in objects:
+        with (target / item['file']).open('x', encoding='utf-8', newline='\n') as handle:
+            handle.write(item['expression'].rstrip() + '\n')
+    manifest = [{key: value for key, value in item.items() if key != 'expression'} for item in objects]
+    with (target / 'manifest.json').open('x', encoding='utf-8', newline='\n') as handle:
+        json.dump({'source': 'generated TMDL', 'objects': manifest}, handle, indent=2, ensure_ascii=False)
+    return {'folder': str(target), 'objects': len(objects), 'manifest': str(target / 'manifest.json')}
 
 
 def _inventory_images_if_extracted(report_name, output_dir=None):
@@ -2743,6 +3148,58 @@ def _main():
     )
 
     parser.add_argument(
+        '--reconstruction-plan', metavar='FILE', default=None,
+        help='Explicit JSON plan for a separate, model-aware report reconstruction'
+    )
+    parser.add_argument(
+        '--reconstruction-base', metavar='DIR', default=None,
+        help='Prepared PBIP project containing the source model for the reconstruction plan'
+    )
+
+    parser.add_argument(
+        '--qlik-engine-csv', action='store_true',
+        help='Export the loaded local Qlik app to CSV and wire the generated PBIP; LOAD field order remains unverified'
+    )
+    parser.add_argument(
+        '--qlik-analyze-field-order', action='store_true',
+        help='Analyze candidate Engine field orders; without --qlik-engine-csv, stop after analysis'
+    )
+    parser.add_argument(
+        '--qlik-pair-evidence', action='store_true',
+        help='Refine ambiguous field-order candidates with Qlik association pairs when no selections are active'
+    )
+    parser.add_argument('--qlik-order-sample-rows', type=int, default=100,
+                        help='Maximum sampled rows per table for Engine field-order analysis')
+    parser.add_argument('--qlik-order-max-domain-values', type=int, default=100000,
+                        help='Maximum distinct Qlik values retrieved per field')
+    parser.add_argument('--qlik-order-max-pair-rows', type=int, default=100000,
+                        help='Maximum Qlik association pairs retrieved per field pair')
+    parser.add_argument(
+        '--qlik-allow-unverified-field-order', action='store_true',
+        help='Explicitly allow wiring Engine CSVs with independently reviewed but unverified field order'
+    )
+    parser.add_argument(
+        '--qlik-order-candidates', metavar='FILE', default=None,
+        help='Unverified Engine column-order candidate report for the current app and reload state'
+    )
+    parser.add_argument(
+        '--qlik-recover-long-text', action='store_true',
+        help='Recover uniquely matched long text values from Qlik field domains'
+    )
+    parser.add_argument(
+        '--qlik-dual-policy', choices=['reject', 'text', 'number'], default='reject',
+        help='Explicit policy for mixed Qlik dual values (default: reject)'
+    )
+    parser.add_argument(
+        '--qlik-allow-oversized-text', action='store_true',
+        help='Explicitly allow values that may be truncated in the Power BI model'
+    )
+    parser.add_argument(
+        '--qlik-column-alias', action='append', default=[], metavar='TABLE.TARGET=SOURCE',
+        help='Explicitly map a missing Qlik column to a verified source column; repeat as needed'
+    )
+
+    parser.add_argument(
         '--workers',
         metavar='N',
         type=int,
@@ -3077,6 +3534,8 @@ def _main():
 
     args = parser.parse_args()
 
+    if (args.reconstruction_plan or args.reconstruction_base) and (args.wizard or args.config):
+        parser.error('planned reconstruction does not support --wizard or --config')
     if args.final_project_check and (args.wizard or args.config):
         parser.error('--final-project-check does not support --wizard or --config')
 
@@ -3129,6 +3588,73 @@ def _main():
 
     # Route the single migrate.py input to file or folder execution.
     args = _apply_argument_simplification(args)
+    if bool(getattr(args, 'reconstruction_plan', None)) != bool(getattr(args, 'reconstruction_base', None)):
+        parser.error('--reconstruction-plan and --reconstruction-base must be supplied together')
+    if getattr(args, 'qlik_pair_evidence', False) and not getattr(args, 'qlik_analyze_field_order', False):
+        parser.error('--qlik-pair-evidence requires --qlik-analyze-field-order')
+    if getattr(args, 'qlik_analyze_field_order', False):
+        if (args.batch or not args.qlik_file or not args.qlik_file.lower().endswith('.qvf')
+                or args.skip_extraction or args.dry_run or not args.output_dir
+                or args.evidence_manifest or args.final_project_check or args.reconstruction_plan
+                or args.qlik_order_candidates or args.server_url or args.deploy or args.deploy_bundle
+                or args.package or args.wizard or args.config):
+            parser.error('Engine field-order analysis requires one fresh QVF and a new --output-dir; '
+                         'candidate input, reconstruction and alternate execution modes are not supported')
+        if os.path.exists(args.output_dir):
+            parser.error('Engine field-order analysis requires an output directory that does not exist')
+        if min(args.qlik_order_sample_rows, args.qlik_order_max_domain_values, args.qlik_order_max_pair_rows) < 1:
+            parser.error('Engine field-order analysis limits must be positive')
+        if args.qlik_engine_csv and not args.qlik_allow_unverified_field_order:
+            parser.error('candidate-based Engine export requires explicit --qlik-allow-unverified-field-order')
+    if getattr(args, 'reconstruction_plan', None):
+        unsupported_modes = ('shared_model', 'merge', 'assess_server', 'global_assess',
+                             'check_drift', 'server_url', 'server_test', 'assess', 'web_ui',
+                             'validate_data', 'deploy', 'deploy_bundle', 'package', 'sync',
+                             'incremental', 'merge_preview')
+        if (args.batch or not args.qlik_file or args.skip_extraction or args.dry_run
+                or args.output_format != 'pbip' or not args.output_dir
+                or args.evidence_manifest or args.final_project_check or args.qlik_engine_csv
+                or any(getattr(args, name, None) for name in unsupported_modes)):
+            parser.error('planned reconstruction requires one fresh input, a new --output-dir and PBIP output; '
+                         'alternate execution, evidence, final check, Engine CSV, deployment and packaging modes are not supported')
+        if os.path.exists(args.output_dir):
+            parser.error('planned reconstruction requires an output directory that does not exist')
+        source_name = os.path.splitext(os.path.basename(args.qlik_file))[0]
+        base = os.path.abspath(args.reconstruction_base)
+        output = os.path.realpath(os.path.abspath(args.output_dir))
+        real_base = os.path.realpath(base)
+        try:
+            if os.path.normcase(os.path.commonpath((output, real_base))) == os.path.normcase(real_base):
+                parser.error('planned reconstruction output must not be inside the prepared project')
+        except ValueError:
+            pass
+        if (os.path.basename(os.path.normpath(base)).casefold() != source_name.casefold()
+                or not os.path.isfile(os.path.join(base, source_name + '.pbip'))
+                or not os.path.isdir(os.path.join(base, source_name + '.SemanticModel'))
+                or not os.path.isdir(os.path.join(base, source_name + '.Report'))):
+            parser.error('--reconstruction-base must be a PBIP project folder matching the input app name')
+        if not os.path.isfile(args.reconstruction_plan):
+            parser.error('--reconstruction-plan must reference an existing JSON file')
+    if getattr(args, 'qlik_column_alias', []) and not getattr(args, 'qlik_engine_csv', False):
+        parser.error('--qlik-column-alias requires --qlik-engine-csv')
+    if getattr(args, 'qlik_allow_unverified_field_order', False) and not getattr(args, 'qlik_engine_csv', False):
+        parser.error('--qlik-allow-unverified-field-order requires --qlik-engine-csv')
+    if (getattr(args, 'qlik_order_candidates', None) or getattr(args, 'qlik_recover_long_text', False)
+            or getattr(args, 'qlik_dual_policy', 'reject') != 'reject'
+            or getattr(args, 'qlik_allow_oversized_text', False)) and not getattr(args, 'qlik_engine_csv', False):
+        parser.error('Qlik Engine candidate, long-text and dual options require --qlik-engine-csv')
+    if getattr(args, 'qlik_order_candidates', None) and not os.path.isfile(args.qlik_order_candidates):
+        parser.error('--qlik-order-candidates must reference an existing JSON file')
+    if getattr(args, 'qlik_order_candidates', None) and not getattr(args, 'qlik_allow_unverified_field_order', False):
+        parser.error('--qlik-order-candidates requires explicit --qlik-allow-unverified-field-order')
+    if getattr(args, 'qlik_engine_csv', False):
+        if (args.batch or not args.qlik_file or not args.qlik_file.lower().endswith('.qvf')
+                or args.skip_extraction or args.output_format != 'pbip'):
+            parser.error('--qlik-engine-csv requires a single QVF, fresh extraction and PBIP output')
+        try:
+            args.qlik_column_aliases = _parse_qlik_column_aliases(args.qlik_column_alias)
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.final_project_check:
         common = {'qlik_file', 'source', 'output_dir', 'out', 'final_project_check',
                   'evidence_manifest', 'evidence_verify', 'conversion_diagnostics', 'json',
@@ -3137,7 +3663,8 @@ def _main():
                   'autoheal_iterations', 'ensure_open_strict', 'rewrite_policy', 'verbose', 'quiet'}
         single = {'src', 'validate', 'post_check', 'no_compare', 'compare', 'optimize_dax',
                   'time_intelligence', 'qa', 'self_heal_v3', 'repair_strategies',
-                  'schema_validate', 'connection_map', 'manifest', 'preflight'}
+                  'schema_validate', 'connection_map', 'manifest', 'preflight',
+                  'qlik_engine_csv', 'qlik_column_alias', 'preceptor_review'}
         batch = {'batch', 'workers', 'parallel'}
         if not (args.qlik_file or args.batch) or (args.qlik_file and args.batch):
             parser.error('--final-project-check requires exactly one file or directory')
@@ -3268,11 +3795,27 @@ def _main():
             return ExitCode.GENERAL_ERROR
 
     # ── Shared-model merge mode (superset of --merge) ─────────
+    if getattr(args, 'shared_model', None) or args.merge:
+        unsupported_merge = []
+        for flag, attribute in (('--force-merge', 'force_merge'), ('--strict-merge', 'strict_merge')):
+            if getattr(args, attribute, False):
+                unsupported_merge.append(flag)
+        if args.merge:
+            for flag, attribute in (('--merge-preview', 'merge_preview'), ('--assess-merge', 'assess_merge'),
+                                    ('--save-merge-config', 'save_merge_config')):
+                if getattr(args, attribute, None):
+                    unsupported_merge.append(flag)
+            if getattr(args, 'model_name', 'SharedModel') != 'SharedModel':
+                unsupported_merge.append('--model-name')
+        if unsupported_merge:
+            print('Unsupported merge options: ' + ', '.join(unsupported_merge))
+            return ExitCode.GENERAL_ERROR
+
     if getattr(args, 'shared_model', None):
         try:
             from powerbi_import.shared_model import SharedModelBuilder
             from powerbi_import.thin_report_generator import generate_thin_reports
-            from powerbi_import.merge_assessment import generate_merge_assessment
+            from powerbi_import.merge_assessment import generate_merge_report
             from qlik_export.format_adapter import adapt_qlik_for_generation
             from qlik_export.extraction_orchestrator import ExtractionOrchestrator
 
@@ -3281,12 +3824,9 @@ def _main():
             apps = []
             for app_path in args.shared_model:
                 if not os.path.isfile(app_path):
-                    print(f"  ⚠ File not found: {app_path}")
-                    continue
-                qlik_dir = os.path.join(os.path.dirname(__file__), 'qlik_export')
-                orchestrator = ExtractionOrchestrator(output_dir=qlik_dir)
-                orchestrator.extract(app_path)
-                extracted = orchestrator.get_extraction_summary_data()
+                    raise FileNotFoundError(f'File not found: {app_path}')
+                orchestrator = ExtractionOrchestrator()
+                extracted = orchestrator.extract(app_path)
                 adapted = adapt_qlik_for_generation(extracted)
                 app_name = os.path.splitext(os.path.basename(app_path))[0]
                 apps.append({'name': app_name, 'data': adapted})
@@ -3300,13 +3840,10 @@ def _main():
             # Load merge config if specified
             merge_config_file = getattr(args, 'merge_config', None)
             if merge_config_file:
-                try:
-                    from powerbi_import.merge_config import load_merge_config
-                    mc = load_merge_config(merge_config_file)
-                    builder.apply_config(mc)
-                    print(f"  ✓ Merge config loaded: {merge_config_file}")
-                except Exception as e:
-                    print(f"  ⚠ Merge config load failed: {e}")
+                from powerbi_import.merge_config import load_merge_config
+                mc = load_merge_config(merge_config_file)
+                builder.apply_config(mc)
+                print(f"  ✓ Merge config loaded: {merge_config_file}")
 
             for app in apps:
                 builder.add_app(app['name'], app['data'])
@@ -3314,34 +3851,32 @@ def _main():
             merge_out = args.output_dir or os.path.join('output', 'shared', model_name)
 
             # Assess-merge only mode
-            if getattr(args, 'assess_merge', False) or getattr(args, 'merge_preview', False):
+            if args.dry_run or getattr(args, 'assess_merge', False) or getattr(args, 'merge_preview', False):
                 result = builder.assess()
-                assessment = generate_merge_assessment(result)
+                assessment = generate_merge_report(result)
                 print(f"\n  Merge Score:    {assessment.get('merge_score', 0)}/100")
-                print(f"  Shared tables:  {assessment.get('shared_tables', 0)}")
-                print(f"  Unique tables:  {assessment.get('unique_tables', 0)}")
-                print(f"  Conflicts:      {assessment.get('conflicts', 0)}")
+                print(f"  Shared tables:  {len(assessment['merge_candidates'])}")
+                print(f"  Unique tables:  {sum(map(len, assessment['unique_tables'].values()))}")
+                print(f"  Conflicts:      {len(assessment['measure_conflicts'])}")
                 return ExitCode.SUCCESS
 
             result = builder.build(merge_out, model_name=model_name)
-            assessment = generate_merge_assessment(result)
+            assessment = generate_merge_report(result['assessment'])
 
             # Save merge config if requested
             save_config = getattr(args, 'save_merge_config', None)
             if save_config:
-                try:
-                    from powerbi_import.merge_config import save_merge_config
-                    save_merge_config(result.get('decisions', {}), save_config)
-                    print(f"  ✓ Merge config saved: {save_config}")
-                except Exception as e:
-                    print(f"  ⚠ Save merge config failed: {e}")
+                from powerbi_import.merge_config import save_merge_config
+                save_merge_config(result['assessment'], [app['name'] for app in apps],
+                                  save_config, result['merged'])
+                print(f"  ✓ Merge config saved: {save_config}")
 
             # Generate thin reports
             thin_reports = generate_thin_reports(result, merge_out, model_name)
 
             print(f"\n  Model name:     {model_name}")
-            print(f"  Shared tables:  {assessment.get('shared_tables', 0)}")
-            print(f"  Unique tables:  {assessment.get('unique_tables', 0)}")
+            print(f"  Shared tables:  {len(assessment['merge_candidates'])}")
+            print(f"  Unique tables:  {sum(map(len, assessment['unique_tables'].values()))}")
             print(f"  Thin reports:   {len(thin_reports)}")
             print(f"\n✓ Shared model: {merge_out}")
 
@@ -3367,7 +3902,7 @@ def _main():
         try:
             from powerbi_import.shared_model import SharedModelBuilder
             from powerbi_import.thin_report_generator import generate_thin_reports
-            from powerbi_import.merge_assessment import generate_merge_assessment
+            from powerbi_import.merge_assessment import generate_merge_report
             from qlik_export.format_adapter import adapt_qlik_for_generation
             from qlik_export.extraction_orchestrator import ExtractionOrchestrator
 
@@ -3375,12 +3910,9 @@ def _main():
             apps = []
             for app_path in args.merge:
                 if not os.path.isfile(app_path):
-                    print(f"  \u26a0 File not found: {app_path}")
-                    continue
-                qlik_dir = os.path.join(os.path.dirname(__file__), 'qlik_export')
-                orchestrator = ExtractionOrchestrator(output_dir=qlik_dir)
-                orchestrator.extract(app_path)
-                extracted = orchestrator.get_extraction_summary_data()
+                    raise FileNotFoundError(f'File not found: {app_path}')
+                orchestrator = ExtractionOrchestrator()
+                extracted = orchestrator.extract(app_path)
                 adapted = adapt_qlik_for_generation(extracted)
                 app_name = os.path.splitext(os.path.basename(app_path))[0]
                 apps.append({'name': app_name, 'data': adapted})
@@ -3391,16 +3923,25 @@ def _main():
                 return ExitCode.GENERAL_ERROR
 
             builder = SharedModelBuilder()
+            merge_config_file = getattr(args, 'merge_config', None)
+            if merge_config_file:
+                from powerbi_import.merge_config import load_merge_config
+                builder.apply_config(load_merge_config(merge_config_file))
             for app in apps:
                 builder.add_app(app['name'], app['data'])
 
             merge_out = args.output_dir or os.path.join('output', 'merged')
+            if args.dry_run:
+                assessment = generate_merge_report(builder.assess())
+                print(f"  Dry-run merge assessment: {len(assessment['merge_candidates'])} shared table(s)")
+                return ExitCode.SUCCESS
             result = builder.build(merge_out)
-            assessment = generate_merge_assessment(result)
+            assessment = generate_merge_report(result['assessment'])
+            thin_reports = generate_thin_reports(result, merge_out, 'SharedModel')
 
-            print(f"\n  Shared tables:  {assessment.get('shared_tables', 0)}")
-            print(f"  Unique tables:  {assessment.get('unique_tables', 0)}")
-            print(f"  Thin reports:   {len(apps)}")
+            print(f"\n  Shared tables:  {len(assessment['merge_candidates'])}")
+            print(f"  Unique tables:  {sum(map(len, assessment['unique_tables'].values()))}")
+            print(f"  Thin reports:   {len(thin_reports)}")
             print(f"\n\u2713 Merged project: {merge_out}")
             return ExitCode.SUCCESS
         except Exception as e:
@@ -3450,7 +3991,7 @@ def _main():
     # ── Global assessment mode (cross-app merge analysis) ─────
     if getattr(args, 'global_assess', False):
         try:
-            from powerbi_import.global_assessment import run_global_assessment
+            from powerbi_import.global_assessment import run_global_assessment, save_global_assessment_json
             from qlik_export.format_adapter import adapt_qlik_for_generation
             from qlik_export.extraction_orchestrator import ExtractionOrchestrator
 
@@ -3475,25 +4016,28 @@ def _main():
                 if unresolved_qvw:
                     print(f"  \u2717 Skipping unresolved QVW input: {app_path}")
                     continue
-                qlik_dir = os.path.join(os.path.dirname(__file__), 'qlik_export')
-                orchestrator = ExtractionOrchestrator(output_dir=qlik_dir)
-                orchestrator.extract(resolved_app)
-                extracted = orchestrator.get_extraction_summary_data()
+                orchestrator = ExtractionOrchestrator()
+                extracted = orchestrator.extract(resolved_app)
                 adapted = adapt_qlik_for_generation(extracted)
                 app_name = os.path.splitext(os.path.basename(resolved_app))[0]
                 apps.append({'name': app_name, 'data': adapted})
                 print(f"  \u2713 Analyzed: {app_name}")
 
-            result = run_global_assessment(apps)
+            if len(apps) < 2:
+                print("  ✗ At least 2 resolved apps required for global assessment")
+                return ExitCode.GENERAL_ERROR
+
+            result = run_global_assessment(
+                [app['data'] for app in apps], [app['name'] for app in apps]
+            )
 
             out_dir = args.output_dir or os.path.join('output', 'assessments')
             os.makedirs(out_dir, exist_ok=True)
             report_path = os.path.join(out_dir, 'global_assessment.json')
-            with open(report_path, 'w', encoding='utf-8') as f:
-                json.dump(result, f, indent=2, ensure_ascii=False)
+            save_global_assessment_json(result, report_path)
 
-            print(f"\n  Merge clusters: {result.get('cluster_count', 0)}")
-            print(f"  Total pairs:    {result.get('total_pairs', 0)}")
+            print(f"\n  Merge clusters: {len(result.merge_clusters)}")
+            print(f"  Total pairs:    {len(result.pairwise_scores)}")
             print(f"\n\u2713 Global assessment: {report_path}")
             return ExitCode.SUCCESS
         except Exception as e:
@@ -3761,6 +4305,28 @@ def _main():
     # Plugin hook: post_extraction
     plugin_manager.call_hook('post_extraction', extracted_data={})
 
+    if getattr(args, 'qlik_analyze_field_order', False) and results.get('extraction'):
+        try:
+            analysis = analyze_qlik_engine_field_order(
+                args.qlik_file, args.output_dir, sample_rows=args.qlik_order_sample_rows,
+                max_domain_values=args.qlik_order_max_domain_values,
+                pair_evidence=args.qlik_pair_evidence, max_pair_rows=args.qlik_order_max_pair_rows,
+            )
+        except Exception as exc:
+            logger.error('Qlik Engine field-order analysis failed: %s', exc)
+            if not json_mode:
+                print(f'  Qlik Engine field-order analysis failed: {exc}')
+            return ExitCode.EXTRACTION_FAILED
+        results['qlik_field_order_analysis'] = analysis
+        if not json_mode:
+            print(f"  Qlik Engine field-order candidates: {analysis['report']} "
+                  f"({analysis['candidate_tables']}/{analysis['tables']} tables; not independently verified)")
+        if not args.qlik_engine_csv:
+            if json_mode:
+                print(json.dumps({'status': 'success', 'mode': 'field_order_analysis', **analysis}, indent=2))
+            return ExitCode.SUCCESS
+        args.qlik_order_candidates = analysis['report']
+
     # Step 1b: Assessment (optional)
     if args.assess and results.get('extraction'):
         try:
@@ -3824,6 +4390,31 @@ def _main():
 
         progress.start("Generating Power BI project")
         _observe_evidence('generation', 'error', 'generation_interrupted')
+        profile_options = {}
+        csv_prepared = None
+        if getattr(args, 'qlik_engine_csv', False):
+            try:
+                prepare_options = {}
+                if args.qlik_order_candidates:
+                    prepare_options['order_candidates'] = args.qlik_order_candidates
+                if args.qlik_recover_long_text:
+                    prepare_options['recover_long_text'] = True
+                if args.qlik_dual_policy != 'reject':
+                    prepare_options['dual_policy'] = args.qlik_dual_policy
+                if args.qlik_allow_unverified_field_order:
+                    prepare_options['allow_unverified_field_order'] = True
+                if args.qlik_allow_oversized_text:
+                    prepare_options['allow_oversized_text'] = True
+                csv_prepared = prepare_qlik_engine_csv(args.qlik_file, source_basename, args.output_dir,
+                                                       args.qlik_column_aliases, **prepare_options)
+                profile_options['source_uniqueness'] = csv_prepared['source_uniqueness']
+                profile_options['field_value_orders'] = csv_prepared.get('field_value_orders')
+                if 'source_datasources' in csv_prepared:
+                    profile_options['source_datasources'] = csv_prepared['source_datasources']
+            except Exception as exc:
+                logger.error('Qlik Engine CSV preparation failed: %s', exc)
+                progress.fail('Qlik Engine CSV preparation failed')
+                return ExitCode.GENERATION_FAILED
         results['generation'] = run_generation(
             report_name=source_basename,
             output_dir=args.output_dir,
@@ -3835,6 +4426,7 @@ def _main():
             paginated=getattr(args, 'paginated', False),
             sample_data=getattr(args, 'sample_data', None),
             bridge_tables=getattr(args, 'bridge_tables', 'none'),
+            **profile_options,
         )
         _observe_evidence('generation', 'passed' if results['generation'] is True else 'failed',
                           'generation_returned_success' if results['generation'] is True else 'generation_unsuccessful')
@@ -3960,6 +4552,23 @@ def _main():
                 )
         except Exception as exc:
             logger.debug("Power Query folder export skipped: %s", exc)
+
+    if results.get('generation') and getattr(args, 'qlik_engine_csv', False) and not args.dry_run:
+        try:
+            csv_result = run_qlik_engine_csv(
+                args.qlik_file, source_basename, args.output_dir, args.qlik_column_aliases,
+                prepared=csv_prepared,
+                allow_unverified_field_order=getattr(args, 'qlik_allow_unverified_field_order', False),
+                allow_oversized_text=getattr(args, 'qlik_allow_oversized_text', False),
+            )
+            results['qlik_engine_csv'] = csv_result
+            if not json_mode:
+                print(f"  Qlik Engine CSV: {csv_result['table_count']} tables; "
+                      "LOAD field order requires independent verification")
+        except Exception as exc:
+            logger.error('Qlik Engine CSV export or wiring failed: %s', exc)
+            results['qlik_engine_csv'] = {'error': str(exc)}
+            results['generation'] = False
 
     # ── Lineage map generation ────────────────────────────────
     if results.get('generation') and not args.dry_run:
@@ -4320,11 +4929,11 @@ def _main():
     if getattr(args, 'gate', None) and results.get('generation') and not args.dry_run:
         extra_metrics = {
             'migration_profile': getattr(args, 'profile', None),
-            'rls_audit_passed': bool(sec_info),
+            'rls_audit_passed': False,
             'image_count': (img_info or {}).get('row_count', 0),
-            'images_reviewed': True,
+            'images_reviewed': False,
             'm_query_count': (pq_info or {}).get('query_files', 0),
-            'm_queries_reviewed': True,
+            'm_queries_reviewed': False,
         }
         gate_result = _evaluate_quality_gate(
             app_id=source_basename,
@@ -4529,20 +5138,33 @@ def _main():
         except Exception as exc:
             logger.debug("Repair strategies skipped: %s", exc)
 
+    if results.get('generation') and not args.dry_run:
+        try:
+            dax_info = export_dax_objects(source_basename, args.output_dir)
+            results['dax_export'] = dax_info
+            if dax_info and not json_mode:
+                print(f"  DAX objects: {dax_info['objects']} exported to {dax_info['folder']}")
+        except Exception as exc:
+            logger.warning('DAX object export failed: %s', exc)
+            results['dax_export'] = {'error': str(exc)}
+
     # ── v12: Preceptor review loop ────────────────────────────
     if getattr(args, 'preceptor_review', False) and results.get('generation') and not args.dry_run:
         try:
             from powerbi_import.preceptor import run_preceptor_review
             out_base = args.output_dir or os.path.join('artifacts', 'powerbi_projects', 'migrated')
             project_dir = os.path.join(out_base, source_basename)
-            qlik_dir = os.path.join(os.path.dirname(__file__), 'qlik_export')
-            review = run_preceptor_review(project_dir, qlik_dir)
+            review_path = os.path.join(project_dir, 'preceptor_review.json')
+            review = run_preceptor_review(project_dir, _intermediate_dir(), output_path=review_path,
+                                          quiet=json_mode)
+            results['preceptor_review'] = review.to_dict()
             if not json_mode:
                 status = review.status if hasattr(review, 'status') else 'unknown'
-                score = review.final_score if hasattr(review, 'final_score') else 0
+                score = review.final_scorecard.average()
                 print(f"  \u2713 Preceptor review: {status} (score={score:.1f})")
         except Exception as exc:
-            logger.debug("Preceptor review skipped: %s", exc)
+            logger.warning("Preceptor review failed: %s", exc)
+            results['preceptor_review'] = {'error': str(exc)}
 
     # ── v12: Full lineage map ─────────────────────────────────
     if getattr(args, 'full_lineage', False) and results.get('generation') and not args.dry_run:
@@ -4653,7 +5275,7 @@ def _main():
             from powerbi_import.report_packager import package_migration
             out_base = args.output_dir or os.path.join('artifacts', 'powerbi_projects', 'migrated')
             project_dir = os.path.join(out_base, source_basename)
-            zip_path = package_migration(source_basename, project_dir)
+            zip_path = package_migration(source_basename, project_dir, project_dir=project_dir)
             if not json_mode:
                 print(f"  \u2713 Package: {zip_path}")
         except Exception as exc:
@@ -4893,6 +5515,38 @@ def _main():
         except Exception as exc:
             logger.debug("Manifest generation skipped: %s", exc)
 
+    if getattr(args, 'reconstruction_plan', None) and results.get('generation') and not args.dry_run:
+        try:
+            from pathlib import Path
+            from scripts.reconstruct_qlik_report import build as build_reconstructed_report
+            destination = Path(args.output_dir) / 'reconstructed' / source_basename
+            reconstruction = build_reconstructed_report(
+                Path(args.reconstruction_base), destination, Path(args.reconstruction_plan),
+                source_qvf=Path(args.qlik_file), preceptor=args.preceptor_review,
+            )
+            results['planned_reconstruction'] = {
+                'project_dir': str(destination), 'visual_count': len(reconstruction['visuals']),
+                'source_project': str(Path(args.reconstruction_base).resolve()),
+                'data_and_visual_equivalence': 'not_verified',
+                'data_sources': 'caller_supplied_project_paths_may_be_external',
+            }
+            if args.verify_open:
+                from powerbi_import.openability import check_openability
+                open_report = check_openability(str(destination))
+                results['planned_reconstruction']['openability'] = open_report.to_dict()
+                if not open_report.openable:
+                    return _validation_failure('Planned reconstruction openability preflight', json_mode,
+                                               args.qlik_file, open_report.to_dict())
+            if not json_mode:
+                print(f"  Planned reconstruction: {destination} ({len(reconstruction['visuals'])} visuals)")
+                print('  Prepared model and plan were supplied by the caller; data and visual equivalence are not verified.')
+                print('  Data source paths may still reference the prepared project or other external locations.')
+        except Exception as exc:
+            logger.error('Planned reconstruction failed: %s', exc)
+            if not json_mode:
+                print(f'  Planned reconstruction failed: {exc}')
+            return ExitCode.GENERATION_FAILED
+
     # All supported project writers, including connection rewriting and manifest,
     # have finished. The result is independent of evidence/readiness and gates.
     final_state = _final_check_context.get()
@@ -4930,6 +5584,10 @@ def _main():
             json_result["post_check"] = results['post_check']
         if results.get('ensure_open_result') is not None:
             json_result["ensure_open"] = results['ensure_open_result']
+        if results.get('planned_reconstruction'):
+            json_result['planned_reconstruction'] = results['planned_reconstruction']
+        if results.get('qlik_field_order_analysis'):
+            json_result['qlik_field_order_analysis'] = results['qlik_field_order_analysis']
         if final_state is not None:
             json_result['final_project_check'] = final_state['result']
             final_state['payload'] = json_result
@@ -5079,6 +5737,22 @@ def _main():
 
 
 def main():
+    """Isolate intermediate files for Engine and planned reconstruction runs."""
+    isolated_options = ('--reconstruction-plan', '--qlik-engine-csv', '--qlik-analyze-field-order')
+    isolate = any(len(arg.split('=', 1)[0]) > 2 and arg.startswith('--')
+                  and any(option.startswith(arg.split('=', 1)[0]) for option in isolated_options)
+                  for arg in sys.argv[1:])
+    if isolate:
+        with tempfile.TemporaryDirectory(prefix='qlik-planned-') as intermediate:
+            token = _planned_intermediate.set(intermediate)
+            try:
+                return _main_with_observation()
+            finally:
+                _planned_intermediate.reset(token)
+    return _main_with_observation()
+
+
+def _main_with_observation():
     """Preserve legacy behavior unless an observation is explicitly requested."""
     requested = any(len(arg) > 2 and arg.startswith('--') and '--evidence-manifest'.startswith(arg)
                     for arg in sys.argv[1:])

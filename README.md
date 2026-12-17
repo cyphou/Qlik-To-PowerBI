@@ -131,6 +131,85 @@ the migrated results match Qlik. Inspect repair actions and independently test
 the model, data and visuals before relying on a migration. See the
 [Deterministic Migration Guide](docs/guides/DETERMINISTIC_MIGRATION.md).
 
+### Qlik Engine CSV Exports
+
+For a single QVF loaded in the local Qlik Sense Desktop Engine, export its
+current reload state and connect the generated PBIP to CSV in one migration:
+
+```bash
+pip install -e ".[qlik-engine]"
+python migrate.py app.qvf --qlik-engine-csv --no-ensure-open
+```
+
+For apps without usable LOAD-order metadata, analyze field domains first:
+
+```bash
+python migrate.py app.qvf --output-dir ./order-analysis --qlik-analyze-field-order --qlik-pair-evidence
+```
+
+This analysis does not generate a PBIP. It records the QVF SHA-256, reload
+state, and candidate orders without row values. Pair evidence requires no
+active default-state selections; checking before and after cannot detect a
+selection changed and restored during analysis. A unique sampled candidate is
+not proof of the complete row order: independently compare source values and
+associations. Analysis and CSV export can also be combined, with explicit
+`--qlik-engine-csv --qlik-allow-unverified-field-order`; use a new output
+directory. The report remains unverified even after that opt-in.
+
+CSV cannot preserve both parts of Qlik dual values: the default policy rejects
+them; `--qlik-dual-policy text` or `number` explicitly selects one part.
+`--qlik-recover-long-text` attempts recovery only for unique prefixes, and
+unresolved truncation blocks wiring. Text exceeding 32,766 UTF-16 code units
+also blocks wiring because Power BI can truncate it; `--qlik-allow-oversized-text`
+is an explicit acceptance of potential data loss, not a lossless conversion.
+Failed runs can leave sensitive, partial CSV exports in the output directory;
+protect and review them. Hashes and CSV headers are checked before wiring.
+
+The Engine app title and reload time must match the extracted QVF. The LOAD
+script supplies a **candidate**, not independently verified, row-value column
+order; compare values with Qlik before using the data. Missing Engine-internal
+keys are blank-filled, so relationships can be incomplete. An independently
+verified mapping can be supplied with `--qlik-column-alias TABLE.TARGET=SOURCE`.
+The JSON migration report and HTML dashboard identify each CSV table, row count,
+unverified order, blank-filled columns and supplied aliases. They do not prove
+Power BI refresh or value equivalence. The export directory must not already
+exist. This option is available for single-QVF PBIP migrations only.
+Relationship cardinalities use Qlik key statistics and the exported CSV values,
+including case-insensitive collisions. The report records the selected
+cardinalities and flags collisions; many-to-many filters and Qlik's
+case-sensitive identifiers still require independent equivalence checks.
+When direct Engine CSV sources replace missing datasource metadata, source
+associations are recorded but are not automatically turned into relationships.
+Model relationships and cross-table filtering must be independently validated.
+
+`GetTablesAndKeys` field order can differ from `GetTableData` row-value order.
+For every nonempty multicolumn table, provide an independently verified row-value
+order as a JSON object mapping table names to lists of present field names:
+
+```json
+{"ItemClass": ["Item Class Desc", "Item Class"]}
+```
+
+```bash
+pip install -e ".[qlik-engine]"
+python -m qlik_export.qvf_engine_export app.qvf --output-dir ./engine-data --column-order-json ./verified-orders.json
+```
+
+The exporter checks field coverage, not whether the supplied order is correct.
+It marks multicolumn table order as unverified, so the wiring script refuses it
+unless the order is independently checked and `--allow-unverified-field-order`
+is explicitly supplied. Row-count equality does not verify column alignment.
+Earlier exports without field-order metadata may contain swapped values; re-export
+and compare against Qlik before wiring them to Power BI. Internal Qlik keys not
+returned by the Engine remain unavailable and must not be assumed to be restored.
+
+With `--qlik-engine-csv`, literal `FieldValue('field', n)` references are
+captured from the loaded app when available. Text-only values may be substituted
+in DAX using that snapshot; dual numeric values and unavailable fields are not
+substituted. The snapshot does not update with later Qlik reloads and does not
+prove refresh equivalence. The standalone exporter also supports
+`--field-value-order maptype` for diagnostics.
+
 ## Core Capabilities
 
 - 🧠 Qlik expressions to DAX conversion

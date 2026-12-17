@@ -11,6 +11,7 @@ import sys
 import json
 import re
 from datetime import datetime
+from powerbi_import.tmdl_generator import RLSConversionError
 
 try:
     from powerbi_import.pbip_generator import PowerBIProjectGenerator
@@ -32,7 +33,8 @@ class PowerBIImporter:
     def import_all(self, generate_pbip=True, report_name=None, output_dir=None,
                    calendar_start=None, calendar_end=None, culture=None,
                    model_mode='import', output_format='pbip', paginated=False,
-                   validate=True, sample_data=None, bridge_tables='none'):
+                   validate=True, sample_data=None, bridge_tables='none',
+                   field_value_orders=None, source_uniqueness=None, source_datasources=None):
         """Import all extracted objects and generate Power BI project.
 
         Args:
@@ -53,7 +55,18 @@ class PowerBIImporter:
         print()
 
         # Load Qlik JSON files and transform to generation-compatible format
-        converted_objects = self._load_converted_objects()
+        converted_objects = (self._load_converted_objects(source_datasources=source_datasources)
+                             if source_datasources is not None else self._load_converted_objects())
+        if source_datasources is not None:
+            converted_objects['_disable_inferred_relationships'] = True
+
+        if source_uniqueness:
+            for datasource in converted_objects.get('datasources', []):
+                for table in datasource.get('tables', []):
+                    for column in table.get('columns', []):
+                        key = (table.get('name', ''), column.get('name', ''))
+                        if key in source_uniqueness:
+                            column['sourceIsUnique'] = source_uniqueness[key]
 
         if not converted_objects.get('datasources'):
             print(f"  [ERROR] No datasources found in {os.path.join(self.source_dir, 'datasources.json')}")
@@ -87,6 +100,9 @@ class PowerBIImporter:
         if bridge_tables and bridge_tables != 'none':
             converted_objects['_bridge_tables'] = bridge_tables
 
+        if field_value_orders is not None:
+            converted_objects['_field_value_orders'] = field_value_orders
+
         # Generate Power BI Project (.pbip) directly from converted objects
         if generate_pbip:
             project_path = self.generate_powerbi_project(
@@ -109,7 +125,7 @@ class PowerBIImporter:
             print("   Open the .pbip files in Power BI Desktop")
             print()
 
-    def _load_converted_objects(self):
+    def _load_converted_objects(self, *, source_datasources=None):
         """Load Qlik JSON files and transform to generation-compatible format.
 
         Reads the 11 Qlik intermediate files, then runs the format adapter
@@ -123,6 +139,8 @@ class PowerBIImporter:
 
         # Load raw Qlik data
         qlik_data = self._load_qlik_json_files()
+        if source_datasources is not None:
+            qlik_data['datasources'] = source_datasources
 
         # Transform via format adapter
         try:
@@ -265,6 +283,8 @@ class PowerBIImporter:
             print(f"  [OK] Power BI Project created: {project_path}")
             return project_path
             
+        except RLSConversionError:
+            raise
         except Exception as e:
             print(f"  [WARN] Error generating Power BI Project: {str(e)}")
             return None
