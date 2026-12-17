@@ -30,6 +30,37 @@ class TestDocumentationStructure:
 class TestDocumentationContent:
     """Test content quality."""
 
+    def test_standalone_conversion_report_notes_are_in_english(self, tmp_path):
+        from tools.migration.migrate_set_analysis import DAXExpression, SetAnalysisConverter, SetExpression
+        from tools.migration.migrate_advanced_aggregations import AdvancedAggregationConverter
+        converter = SetAnalysisConverter(tmp_path)
+        converter.convert_expression('Sum(Sales)')
+        converter.conversions.append((SetExpression('custom'), DAXExpression(
+            dax_code='', complexity='Complex', confidence=0.3,
+            notes='Complex expression requiring manual review', manual_review_needed=True)))
+        report = converter.generate_conversion_report(tmp_path / 'conversion.json')
+        assert report['conversions'][0]['notes'] == 'Direct aggregation conversion'
+        assert report['by_complexity'] == {'Simple': 1, 'Moderate': 0, 'Complex': 1}
+        assert report['manual_review_needed'] == 1
+        assert AdvancedAggregationConverter().convert_aggr_function('invalid')['notes'] == ['Unable to parse Aggr()']
+
+    def test_migration_test_html_report_uses_english(self, tmp_path):
+        from tools.testing.test_migration_suite import MigrationTester
+        tester = MigrationTester(str(tmp_path), str(tmp_path / 'results'))
+        report = tmp_path / 'report.html'
+        tester.generate_html_report(report, {
+            'date': '2026-01-01', 'duration_seconds': 1,
+            'statistics': {'total_files': 1, 'successful': 1, 'failed': 0, 'success_rate': 100},
+            'results': [{'success': True, 'file_name': 'sample.qvf',
+                         'details': {'diagnostic': {'format': 'ZIP', 'size_mb': 1},
+                                     'migration': {'time_seconds': 1, 'recommendation': 'Review'}}}],
+        })
+        content = report.read_text(encoding='utf-8')
+        assert '<html lang="en">' in content
+        assert 'Qlik to Power BI Migration Test Report' in content
+        assert 'Detailed Results' in content
+        assert 'Recommendation:' in content
+
     def test_deterministic_guide_distinguishes_static_and_runtime_checks(self, project_root_dir):
         guide = project_root_dir / 'docs' / 'guides' / 'DETERMINISTIC_MIGRATION.md'
         content = guide.read_text(encoding='utf-8')

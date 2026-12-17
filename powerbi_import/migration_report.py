@@ -156,10 +156,22 @@ class MigrationReport:
             if isinstance(mark, dict):
                 mark = mark.get('type', '')
 
+            if ws.get('unconverted_color_expression'):
+                self.add_item('visual', name, self.APPROXIMATE,
+                              note='Qlik color expression was not converted')
+                continue
+            if (visual_type_map is not None and mark and str(mark).lower() not in visual_type_map
+                    and 'dimensions' in ws and 'measures' in ws
+                    and not ws['dimensions'] and not ws['measures']):
+                self.add_item('visual', name, self.PLACEHOLDER,
+                              note=f'Unmapped Qlik visual "{mark}" has no source bindings')
+                continue
+
             # All mapped visuals are considered exact unless the mark type
             # falls back to the default "tableEx"
             mapped = (visual_type_map or {}).get(str(mark).lower(), 'tableEx')
-            if str(mark).lower() and mapped == 'tableEx' and str(mark).lower() != 'automatic':
+            if (str(mark).lower() and mapped == 'tableEx'
+                    and str(mark).lower() not in ('automatic', 'table', 'straighttable')):
                 status = self.APPROXIMATE
                 note = f'Mark "{mark}" mapped to tableEx (fallback)'
             else:

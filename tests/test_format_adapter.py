@@ -243,6 +243,34 @@ class TestDatasourceAdaptation:
         assert col['caption'] == 'Sales Region'
         assert col['role'] == 'dimension'
 
+    def test_datasource_preserves_verified_source_uniqueness(self):
+        data = {
+            'datasources': [{'tableName': 'CustomerKey', 'connectionType': 'csv',
+                             'columns': [{'name': 'CustomerID', 'dataType': 'string',
+                                          'dataTypeSource': 'source', 'sourceIsUnique': True}]}],
+            'dimensions': [], 'measures': [], 'visualizations': [], 'sheets': [],
+            'variables': [], 'loadscript': {}, 'associations': [], 'bookmarks': [],
+            'master_items': [], 'app_metadata': {},
+        }
+        result = adapt_qlik_for_generation(data)
+        assert result['datasources'][0]['columns'][0]['sourceIsUnique'] is True
+
+    def test_qlik_navigation_controls_keep_non_data_visual_types(self):
+        data = {
+            'datasources': [], 'dimensions': [], 'measures': [],
+            'visualizations': [
+                {'id': 'nav', 'type': 'sn-nav-menu', 'title': 'Pages',
+                 'dimensions': [], 'measures': []},
+                {'id': 'filter-toggle', 'type': 'action-button', 'title': 'Filters',
+                 'dimensions': [], 'measures': []},
+            ],
+            'sheets': [], 'variables': [], 'loadscript': {}, 'associations': [],
+            'bookmarks': [], 'master_items': [], 'app_metadata': {},
+        }
+        result = adapt_qlik_for_generation(data)
+        by_name = {worksheet['name']: worksheet['chart_type'] for worksheet in result['worksheets']}
+        assert by_name == {'Pages': 'pageNavigator', 'Filters': 'actionButton'}
+
     def test_multiple_datasources(self, full_qlik_data):
         result = adapt_qlik_for_generation(full_qlik_data)
         assert len(result['datasources']) == 2
@@ -473,6 +501,24 @@ class TestCalculationAdaptation:
 
 class TestWorksheetAdaptation:
 
+    def test_explicit_fixed_color_is_preserved_but_conditional_color_is_not_guessed(self):
+        data = {
+            'visualizations': [
+                {'type': 'scatterplot', 'title': 'Fixed', 'settings': {'color': {
+                    'auto': False, 'mode': 'primary', 'paletteColor': {'color': '#2a6f80', 'alpha': 1},
+                    'useDimColVal': False, 'useMeasureGradient': False}}},
+                {'type': 'barchart', 'title': 'Conditional', 'settings': {'color': {
+                    'auto': False, 'mode': 'byExpression', 'colorExpression': "If(x, 'red', 'blue')",
+                    'paletteColor': {'color': '#83af9b'}}}},
+                {'type': 'barchart', 'title': 'Malformed', 'settings': {'color': {
+                    'auto': False, 'mode': 'primary', 'paletteColor': None}}},
+            ],
+        }
+        worksheets = adapt_qlik_for_generation(data)['worksheets']
+        assert worksheets[0]['mark_encoding']['color']['palette_colors'] == ['#2a6f80']
+        assert 'mark_encoding' not in worksheets[1]
+        assert 'mark_encoding' not in worksheets[2]
+
     def test_visualizations_become_worksheets(self, full_qlik_data):
         result = adapt_qlik_for_generation(full_qlik_data)
         assert len(result['worksheets']) == 3
@@ -485,7 +531,7 @@ class TestWorksheetAdaptation:
     def test_kpi_type_mapped(self, full_qlik_data):
         result = adapt_qlik_for_generation(full_qlik_data)
         kpi_ws = next(w for w in result['worksheets'] if w['name'] == 'Revenue KPI')
-        assert kpi_ws['chart_type'] == 'card'
+        assert kpi_ws['chart_type'] == 'cardVisual'
 
     def test_worksheet_dimensions_and_measures(self, full_qlik_data):
         result = adapt_qlik_for_generation(full_qlik_data)
@@ -554,8 +600,8 @@ class TestChartTypeMapping:
     KNOWN_PBI_TYPES = {
         'clusteredBarChart', 'lineStackedColumnComboChart', 'lineChart',
         'lineClusteredColumnComboChart',
-        'pieChart', 'scatterChart', 'tableEx', 'pivotTable', 'card',
-        'gauge', 'map', 'treemap', 'waterfallChart', 'boxAndWhisker',
+        'pieChart', 'scatterChart', 'tableEx', 'pivotTable', 'card', 'cardVisual',
+        'gauge', 'map', 'treemap', 'waterfallChart', 'boxAndWhisker', 'pageNavigator',
         'clusteredColumnChart', 'slicer', 'textbox', 'actionButton',
         'stackedBarChart', 'bulletChart', 'wordCloud', 'funnel',
         'donutChart', 'areaChart', 'stackedColumnChart', 'decompositionTree',
@@ -576,6 +622,14 @@ class TestChartTypeMapping:
 # ── Dashboard (sheet) tests ──────────────────────────────────────────
 
 class TestDashboardAdaptation:
+    def test_dashboard_scales_explicit_percent_positions(self):
+        data = {'sheets': [{'id': 'sheet', 'title': 'Overview', 'width': 1280, 'height': 720}],
+                'visualizations': [{'id': 'chart', 'sheetId': 'sheet', 'type': 'barchart',
+                                    'position': {'x': 25, 'y': 50, 'width': 75, 'height': 50,
+                                                 'unit': 'percent'}}]}
+        dashboard = adapt_qlik_for_generation(data)['dashboards'][0]
+        assert dashboard['objects'][0]['position'] == {'x': 320, 'y': 360, 'w': 960, 'h': 360}
+
 
     def test_sheet_cells_resolve_unique_visual_ids_and_positions(self):
         data = {
@@ -718,6 +772,25 @@ class TestSyntheticKeyDetection:
         rels = datasources[0].get('relationships', [])
         assert len(rels) == 1
         assert rels[0]['type'] == 'inner'
+
+    def test_relationship_does_not_copy_other_table_and_connection(self):
+        from qlik_export.format_adapter import _inject_relationships
+
+        datasources = [
+            {'name': 'Sales', 'connection': {'type': 'csv', 'path': 'sales.csv'},
+             'tables': [{'name': 'Sales', 'columns': [{'name': 'CustomerID'}]}]},
+            {'name': 'Customers', 'connection': {'type': 'csv', 'path': 'customers.csv'},
+             'tables': [{'name': 'Customers', 'columns': [{'name': 'CustomerID'}]}]},
+        ]
+        _inject_relationships(datasources, [{
+            'table1': 'Sales', 'table2': 'Customers',
+            'field1': 'CustomerID', 'field2': 'CustomerID',
+        }])
+
+        assert [table['name'] for table in datasources[0]['tables']] == ['Sales']
+        assert [table['name'] for table in datasources[1]['tables']] == ['Customers']
+        assert datasources[0]['connection']['path'] == 'sales.csv'
+        assert datasources[1]['connection']['path'] == 'customers.csv'
 
     def test_composite_key_flagged(self):
         """Multiple associations between same pair get _composite_key flag."""

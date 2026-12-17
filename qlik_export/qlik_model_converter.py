@@ -739,22 +739,22 @@ class QlikModelMigrator:
         Returns:
             Documentation en Markdown
         """
-        doc = ["# Modèle de Données Migré - Qlik → Power BI\n"]
+        doc = ["# Migrated Data Model - Qlik → Power BI\n"]
         doc.append(f"**Tables**: {migration_result['tables_count']}")
-        doc.append(f"**Relations**: {migration_result['relationships_count']}")
-        doc.append(f"**Hiérarchies**: {migration_result['hierarchies_count']}\n")
+        doc.append(f"**Relationships**: {migration_result['relationships_count']}")
+        doc.append(f"**Hierarchies**: {migration_result['hierarchies_count']}\n")
         
         if migration_result.get('synthetic_keys'):
-            doc.append("## ⚠️ Clés Synthétiques Détectées\n")
+            doc.append("## Synthetic Keys Detected\n")
             for key in migration_result['synthetic_keys']:
-                doc.append(f"- `{key}` - Révision manuelle requise\n")
+                doc.append(f"- `{key}` - Manual review required\n")
         
         # Détail des relations
         model = migration_result.get('model', {})
         relationships = model.get('model', {}).get('relationships', [])
         
         if relationships:
-            doc.append("\n## Relations\n")
+            doc.append("\n## Relationships\n")
             for rel in relationships:
                 doc.append(
                     f"- **{rel['fromTable']}**`.{rel['fromColumn']}` → "

@@ -148,6 +148,15 @@ class TestAddCalculations:
 # ═══════════════════════════════════════════════════════════════
 
 class TestAddVisuals:
+    def test_unmapped_unbound_and_conditional_color_are_not_exact(self):
+        report = MigrationReport('test')
+        report.add_visuals([
+            {'name': 'Container', 'mark_type': 'unknown-extension', 'dimensions': [], 'measures': []},
+            {'name': 'Conditional', 'mark_type': 'barchart', 'unconverted_color_expression': True},
+            {'name': 'Inferred', 'mark_type': 'unknown-extension', 'dimensions': ['Region'], 'measures': ['Sales']},
+        ], {'barchart': 'clusteredBarChart'})
+        assert [item['status'] for item in report.items] == ['placeholder', 'approximate', 'approximate']
+
     def test_exact_mapping(self):
         r = MigrationReport("test")
         ws = [{"name": "Sheet1", "mark_type": "bar"}]
@@ -161,6 +170,11 @@ class TestAddVisuals:
         vmap = {"mekko": "tableEx"}
         r.add_visuals(ws, vmap)
         assert r.items[0]["status"] == "approximate"
+
+    def test_native_qlik_table_is_not_a_fallback(self):
+        report = MigrationReport('test')
+        report.add_visuals([{'name': 'Details', 'mark_type': 'table'}], {'table': 'tableEx'})
+        assert report.items[0]['status'] == 'exact'
 
     def test_no_mark_type(self):
         r = MigrationReport("test")

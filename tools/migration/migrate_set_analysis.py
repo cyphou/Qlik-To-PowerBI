@@ -158,7 +158,7 @@ class SetAnalysisConverter:
             dax_code=dax_code,
             complexity="Simple",
             confidence=0.95,
-            notes="Conversion directe d'agrégation"
+            notes="Direct aggregation conversion"
         )
     
     def _convert_with_set_modifier(self, set_expr: SetExpression) -> DAXExpression:
@@ -197,7 +197,7 @@ class SetAnalysisConverter:
             dax_code=dax_code,
             complexity=complexity,
             confidence=confidence,
-            notes=f"Set Analysis converti avec {len(filter_expressions)} filtre(s)",
+            notes=f"Set analysis converted with {len(filter_expressions)} filter(s)",
             manual_review_needed=len(filter_expressions) > 2
         )
     
@@ -205,15 +205,15 @@ class SetAnalysisConverter:
         """Convertit une expression complexe (nécessite révision)"""
         
         # Tentative de conversion basique
-        dax_code = f"// Expression complexe - Révision manuelle requise\n"
+        dax_code = f"// Complex expression - manual review required\n"
         dax_code += f"// Original: {set_expr.original}\n"
-        dax_code += f"// TODO: Convertir en DAX approprié"
+        dax_code += f"// TODO: Convert to appropriate DAX"
         
         return DAXExpression(
             dax_code=dax_code,
             complexity="Complex",
             confidence=0.3,
-            notes="Expression complexe nécessitant révision manuelle",
+            notes="Complex expression requiring manual review",
             manual_review_needed=True
         )
     
@@ -320,11 +320,11 @@ class SetAnalysisConverter:
         report = {
             "total_expressions": len(self.conversions),
             "by_complexity": {
-                "Simple": len([c for _, d in self.conversions if d.complexity == "Simple"]),
-                "Moderate": len([c for _, d in self.conversions if d.complexity == "Moderate"]),
-                "Complex": len([c for _, d in self.conversions if d.complexity == "Complex"])
+                "Simple": sum(1 for _, d in self.conversions if d.complexity == "Simple"),
+                "Moderate": sum(1 for _, d in self.conversions if d.complexity == "Moderate"),
+                "Complex": sum(1 for _, d in self.conversions if d.complexity == "Complex")
             },
-            "manual_review_needed": len([c for _, d in self.conversions if d.manual_review_needed]),
+            "manual_review_needed": sum(1 for _, d in self.conversions if d.manual_review_needed),
             "average_confidence": sum([d.confidence for _, d in self.conversions]) / len(self.conversions) if self.conversions else 0,
             "conversions": [
                 {

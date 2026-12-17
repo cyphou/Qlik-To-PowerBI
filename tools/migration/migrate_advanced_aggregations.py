@@ -84,7 +84,7 @@ class AdvancedAggregationConverter:
         # Parser expression Aggr
         aggr_match = re.search(r'Aggr\((.*?),\s*(.+?)\)$', expression)
         if not aggr_match:
-            result['notes'].append("Impossible de parser Aggr()")
+            result['notes'].append("Unable to parse Aggr()")
             return result
         
         inner_expr = aggr_match.group(1)
@@ -103,7 +103,7 @@ class AdvancedAggregationConverter:
         else:
             result['dax'] = f"SUMX(VALUES({dimension}), [{inner_expr}])"
             result['confidence'] = 70
-            result['notes'].append("Expression personnalisée - vérifier DAX généré")
+            result['notes'].append("Custom expression - review generated DAX")
         
         return result
     
@@ -132,7 +132,7 @@ Running_Total =
     )
 """
             result['confidence'] = 85
-            result['notes'].append("Nécessite colonne Date triée")
+            result['notes'].append("Requires a sorted Date column")
         
         return result
     
@@ -150,7 +150,7 @@ Running_Total =
         
         if nested_count >= 2:
             result['dax'] = """
--- Agrégation multi-niveaux
+-- Multi-level aggregation
 SUMX(
     VALUES(Dimension1),
     CALCULATE(
@@ -160,8 +160,8 @@ SUMX(
 )
 """
             result['confidence'] = 70
-            result['notes'].append("Vérifier logique imbrication")
-            result['notes'].append("Peut nécessiter restructuration modèle")
+            result['notes'].append("Review nested expression logic")
+            result['notes'].append("Model restructuring may be required")
         
         return result
 
@@ -750,9 +750,9 @@ def main():
             else:
                 result = {
                     "original": expr,
-                    "dax": "-- Conversion personnalisée requise",
+                    "dax": "-- Custom conversion required",
                     "confidence": 50,
-                    "notes": ["Expression non reconnue - revoir manuellement"]
+                    "notes": ["Unrecognized expression - review manually"]
                 }
             
             conversions.append(result)

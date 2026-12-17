@@ -413,6 +413,10 @@ class TestQlikScriptMigrator:
         report = migrator.generate_conversion_report("LOAD A FROM [x.csv];", "let...")
         assert isinstance(report, dict)
 
+    def test_report_recommendations_are_in_english(self):
+        report = QlikScriptMigrator().generate_conversion_report('UnknownFunction(Field)', '')
+        assert 'Manually review function: UnknownFunction' in report['recommendations']
+
 
 # ═══════════════════════════════════════════════════════════════
 #  Edge Cases

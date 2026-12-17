@@ -49,7 +49,7 @@ class TestResolveVisualType:
         assert resolve_visual_type("bar") == "clusteredBarChart"
 
     def test_stackedbarchart(self):
-        assert resolve_visual_type("stackedbarchart") == "stackedBarChart"
+        assert resolve_visual_type("stackedbarchart") == "barChart"
 
     # Line / Area
     def test_linechart(self):
@@ -98,7 +98,7 @@ class TestResolveVisualType:
 
     # KPI / Card / Gauge
     def test_kpi(self):
-        assert resolve_visual_type("kpi") == "card"
+           assert resolve_visual_type("kpi") == "cardVisual"
 
     def test_gauge(self):
         assert resolve_visual_type("gauge") == "gauge"
@@ -416,6 +416,63 @@ class TestLayout:
 # ══════════════════════════════════════════════════════════════════
 # 10. Type Map Completeness
 # ══════════════════════════════════════════════════════════════════
+
+def test_query_state_assigns_one_dimension_per_role():
+    state = build_query_state(
+        'barChart',
+        [{'field': 'Country'}, {'field': 'Gender'}],
+        [{'name': 'Women', 'label': 'Women'}],
+        {'Country': 'Employees', 'Gender': 'Employees'},
+        {'Women': ('Employees', "CALCULATE([# of Women])")},
+    )
+    assert state['Category']['projections'][0]['field']['Column']['Property'] == 'Country'
+    assert state['Series']['projections'][0]['field']['Column']['Property'] == 'Gender'
+
+
+def test_card_visual_uses_data_role():
+    state = build_query_state(
+        'cardVisual', [], [{'name': '# of Employees', 'label': '# of Employees'}],
+        {}, {'# of Employees': ('Employees', "DISTINCTCOUNT('Employees'[EmployeeCount])")},
+    )
+    assert list(state) == ['Data']
+    assert state['Data']['projections'][0]['field']['Measure']['Property'] == '# of Employees'
+
+
+def test_single_measure_role_keeps_multiple_measure_series():
+    state = build_query_state(
+        'lineChart', [{'field': 'Month'}],
+        [{'name': 'Hires', 'label': 'Hires'}, {'name': 'Terminations', 'label': 'Terminations'}],
+        {'Month': 'Employees'},
+        {'Hires': ('Employees', '[Total New Hires]'),
+         'Terminations': ('Employees', '[Terminations]')},
+    )
+    assert [projection['field']['Measure']['Property']
+            for projection in state['Y']['projections']] == ['Hires', 'Terminations']
+
+
+def test_clustered_chart_assigns_series_role_and_measure_alias():
+    state = build_query_state(
+        'clusteredBarChart', [{'field': 'Position1'}, {'field': 'Gender'}],
+        [{'name': 'Avg Compensation', 'label': 'Average Salary'}],
+        {'Position1': 'Employees', 'Gender': 'Employees'},
+        {'Avg Compensation': ('Employees', "AVERAGE('Employees'[Salary])")},
+    )
+    assert state['Category']['projections'][0]['field']['Column']['Property'] == 'Position1'
+    assert state['Series']['projections'][0]['field']['Column']['Property'] == 'Gender'
+    measure = state['Y']['projections'][0]
+    assert measure['field']['Measure']['Property'] == 'Avg Compensation'
+    assert measure['nativeQueryRef'] == 'Average Salary'
+
+
+def test_combo_chart_does_not_repeat_measure_across_axes():
+    state = build_query_state(
+        'lineStackedColumnComboChart', [{'field': 'Month'}],
+        [{'name': 'Women', 'label': 'Women'}, {'name': 'Men', 'label': 'Men'}],
+        {'Month': 'Employees'},
+        {'Women': ('Employees', '[# of Women]'), 'Men': ('Employees', '[# of Males]')},
+    )
+    assert state['Y']['projections'][0]['field']['Measure']['Property'] == 'Women'
+    assert state['Y2']['projections'][0]['field']['Measure']['Property'] == 'Men'
 
 class TestTypeMapCompleteness:
     """Verify the VISUAL_TYPE_MAP covers expected types."""

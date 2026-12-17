@@ -1117,8 +1117,10 @@ def _materialize_measure_referenced_columns(model):
             expr = measure.get("expression", "")
             if not expr:
                 continue
+            from powerbi_import.validator import ArtifactValidator
+            searchable_expr = ArtifactValidator._strip_dax_comments_and_strings(expr)
             # Pass 1: Find 'TableName'[Column] references targeting this table
-            for match in qualified_pattern.finditer(expr):
+            for match in qualified_pattern.finditer(searchable_expr):
                 col_ref = match.group(1)
                 if col_ref not in col_names:
                     table["columns"].append({
@@ -1131,7 +1133,7 @@ def _materialize_measure_referenced_columns(model):
                     col_names.add(col_ref)
                     total += 1
             # Pass 2: Unqualified [Column] refs within the owning table
-            for match in unqualified_pattern.finditer(expr):
+            for match in unqualified_pattern.finditer(searchable_expr):
                 col_ref = match.group(1)
                 # Unqualified DAX references can target measures anywhere in
                 # the model. Never materialize those as physical columns.

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Generate screenshot comparisons, model documentation, migration-test labels
+  and standalone conversion-report notes in English; source content remains
+  unchanged. Fix Set Analysis report counts for nonempty conversions.
+- Preserve explicit fixed Qlik visual colors and register custom Power BI themes;
+  expression-driven colors remain unconverted and are reported for review.
+- Replace unbound card visuals with explicit migration placeholders, and flag
+  unmapped extensions and unsupported color expressions in migration reporting.
+- Add a plan-driven report reconstruction workflow and an HCM example. Its
+  field mappings, source data and reconstructed extension visuals require
+  independent verification; no AI calls are made during plan execution.
 - Compare Qlik source tables and columns with declared Power BI model columns;
   ambiguous names remain unresolved and declaration coverage does not prove
   refresh, loaded data, or semantic equivalence.

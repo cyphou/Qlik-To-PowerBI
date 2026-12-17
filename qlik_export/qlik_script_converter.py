@@ -1155,7 +1155,7 @@ class QlikScriptMigrator:
             'unconverted_functions': list(unconverted),
             'conversion_rate': len(qlik_functions - unconverted) / len(qlik_functions) * 100 if qlik_functions else 100,
             'recommendations': [
-                f'Revoir manuellement la fonction: {func}'
+                f'Manually review function: {func}'
                 for func in unconverted
             ]
         }

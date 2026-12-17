@@ -19,6 +19,16 @@ from qlik_export.qlik_model_converter import (
     QlikModelMigrator,
     _infer_column_datatype,
 )
+
+
+def test_model_migration_documentation_is_in_english():
+    result = {'tables_count': 2, 'relationships_count': 1, 'hierarchies_count': 0,
+              'synthetic_keys': ['Synthetic Key'], 'model': {'model': {'relationships': []}}}
+    documentation = QlikModelMigrator().generate_documentation(result)
+    assert 'Migrated Data Model' in documentation
+    assert 'Relationships' in documentation
+    assert 'Synthetic Keys Detected' in documentation
+    assert 'Manual review required' in documentation
 from qlik_export.qlik_script_converter import QlikScriptToPowerQueryConverter
 from fabric_api.tmdl_generator import TMDLGenerator
 

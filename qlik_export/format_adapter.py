@@ -62,7 +62,7 @@ _QLIK_CHART_TYPE_MAP = {
     'pivot-table': 'pivotTable',
     'pivot table': 'pivotTable',
     'pivottable': 'pivotTable',
-    'kpi': 'card',
+    'kpi': 'cardVisual',
     'gauge': 'gauge',
     'map': 'map',
     'treemap': 'treemap',
@@ -75,6 +75,8 @@ _QLIK_CHART_TYPE_MAP = {
     'listbox': 'slicer',
     'text-image': 'textbox',
     'container': 'actionButton',
+    'action-button': 'actionButton',
+    'sn-nav-menu': 'pageNavigator',
     'mekko': 'stackedBarChart',
     'mekkochart': 'stackedBarChart',
     'bullet': 'bulletChart',
@@ -384,6 +386,8 @@ def _adapt_datasources(
                 'hidden': col.get('hidden', False),
                 'description': col.get('comment', col.get('description', '')),
                 'default_format': col.get('formatString', col.get('format', '')),
+                     **({'sourceIsUnique': col['sourceIsUnique']}
+                         if isinstance(col.get('sourceIsUnique'), bool) else {}),
             })
 
         # Table entry
@@ -543,14 +547,6 @@ def _inject_relationships(datasources: List[Dict], associations: List[Dict]):
         target_ds = ds_map.get(table1) or ds_map.get(table2)
         if target_ds:
             target_ds.setdefault('relationships', []).append(rel)
-            # Ensure both tables exist in this datasource
-            existing = {t['name'] for t in target_ds.get('tables', [])}
-            other = table2 if table1 in existing else table1
-            if other and other not in existing:
-                # Add the other table as a stub
-                other_ds = ds_map.get(other)
-                if other_ds and other_ds.get('tables'):
-                    target_ds['tables'].append(other_ds['tables'][0])
         else:
             # No matching datasource — attach to first
             if datasources:
@@ -966,6 +962,19 @@ def _adapt_worksheets(
             'subtitle': viz.get('subtitle', ''),
         }
 
+        settings = viz.get('settings', {})
+        color = settings.get('color', {}) if isinstance(settings, dict) else {}
+        if isinstance(color, dict):
+            palette = color.get('paletteColor', {})
+            fixed_color = palette.get('color') if isinstance(palette, dict) else None
+            if (isinstance(palette, dict) and color.get('auto') is False and color.get('mode') == 'primary'
+                    and not color.get('colorExpression') and not color.get('useDimColVal')
+                    and not color.get('useMeasureGradient') and palette.get('alpha', 1) == 1
+                    and isinstance(fixed_color, str) and re.fullmatch(r'#[0-9a-fA-F]{6}', fixed_color)):
+                worksheet['mark_encoding'] = {'color': {'palette': 'fixed', 'palette_colors': [fixed_color]}}
+            elif color.get('colorExpression'):
+                logger.warning("Visual '%s' uses a Qlik color expression that was not converted", name)
+
         # Slicer-specific configuration from Qlik filter panes
         if qlik_type in ('filterpane', 'listbox'):
             worksheet['slicer_config'] = _extract_slicer_config(viz)
@@ -1209,7 +1218,11 @@ def _adapt_dashboards(
         objects = []
         for i, viz in enumerate(sheet_visuals):
             viz_name = _visual_reference_name(viz, i)
-            bounds = viz.get('bounds', {})
+            bounds = viz.get('position') or viz.get('bounds') or {}
+            if bounds.get('unit') == 'percent':
+                bounds = {key: bounds[key] * scale / 100
+                          for key, scale in (('x', width), ('y', height),
+                                             ('width', width), ('height', height))}
 
             # Compute position from bounds or grid
             x = bounds.get('x', viz.get('col', (i % 3)) * 400)

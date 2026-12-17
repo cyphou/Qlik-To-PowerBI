@@ -1393,6 +1393,16 @@ class TestUnifiedEnums:
 # ═══════════════════════════════════════════════════════════════
 
 class TestMaterializeMeasureReferencedColumns:
+    def test_string_literals_do_not_create_source_columns(self):
+        model = {"model": {"tables": [{
+            "name": "Employees",
+            "columns": [{"name": "Timestamp", "dataType": "DateTime"}],
+            "measures": [{"name": "TimestampFormat",
+                          "expression": '"M/D/YYYY h:mm:ss[.fff] TT"'}],
+        }]}}
+        assert _materialize_measure_referenced_columns(model) == 0
+        assert [column['name'] for column in model['model']['tables'][0]['columns']] == ['Timestamp']
+
     def test_missing_column_gets_materialized_as_hidden(self):
         """Measure referencing 'Table1'[MissingCol] → column materialized as hidden."""
         model = {"model": {"tables": [{

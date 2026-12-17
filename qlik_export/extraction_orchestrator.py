@@ -539,6 +539,14 @@ class ExtractionOrchestrator:
             )
             settings = child_prop if child_prop else cell.get("properties", {})
             position = cell.get("position", cell.get("bounds", {}))
+            columns, rows = qprop.get("columns"), qprop.get("rows")
+            grid = [cell.get(key) for key in ("col", "row", "colspan", "rowspan")]
+            if (isinstance(columns, int) and columns > 0 and isinstance(rows, int) and rows > 0
+                    and all(isinstance(value, int) for value in grid) and isinstance(position, dict)):
+                expected = [value * 100 / scale for value, scale in zip(grid, (columns, rows, columns, rows))]
+                if all(isinstance(position.get(key), (int, float)) and abs(position[key] - target) < 0.5
+                       for key, target in zip(("x", "y", "width", "height"), expected)):
+                    position = {**position, "unit": "percent"}
             normalized_cell = {
                 "name": vis_id,
                 "id": vis_id,
@@ -584,13 +592,24 @@ class ExtractionOrchestrator:
 
     @staticmethod
     def _extract_binary_list_dimensions(child_node: Dict[str, Any]) -> List[Dict[str, Any]]:
-        """Collect listbox fields nested under a filterpane object."""
+        """Collect fields from a listbox or the lists nested in a filter pane."""
         dimensions = []
-        for nested in child_node.get("qChildren", []):
-            prop = nested.get("qProperty", {})
+        pending = [child_node]
+        while pending:
+            node = pending.pop()
+            pending.extend(reversed(node.get("qChildren", [])))
+            prop = node.get("qProperty", {})
             qdef = prop.get("qListObjectDef", {}).get("qDef", {})
             fields = qdef.get("qFieldDefs", []) or []
             labels = qdef.get("qFieldLabels", []) or []
+            library_id = prop.get("qListObjectDef", {}).get("qLibraryId", "")
+            if library_id and not any(fields):
+                dimensions.append({
+                    "field": "",
+                    "name": "",
+                    "label": qdef.get("title", ""),
+                    "libraryId": library_id,
+                })
             for index, field in enumerate(fields):
                 if not field:
                     continue
@@ -601,9 +620,6 @@ class ExtractionOrchestrator:
                     "label": label,
                     "libraryId": "",
                 })
-            dimensions.extend(
-                ExtractionOrchestrator._extract_binary_list_dimensions(nested)
-            )
         return dimensions
 
     @staticmethod

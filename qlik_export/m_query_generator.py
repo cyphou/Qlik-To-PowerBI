@@ -61,7 +61,7 @@ def _build_type_step(columns: List[Dict], prev_step: str = "Source") -> str:
     type_pairs = []
     for col in columns:
         col_name = col.get("name", "")
-        col_type = col.get("dataType", col.get("type", "text"))
+        col_type = col.get("dataType", col.get("datatype", col.get("type", "text")))
         m_type = map_qlik_to_m_type(col_type)
         type_pairs.append(f'{{{_m_escape(col_name)}, {m_type}}}')
     joined = ", ".join(type_pairs)

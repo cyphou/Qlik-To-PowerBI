@@ -43,7 +43,7 @@ class MigrationTester:
                 header = f.read(4)
             
             is_zip = header[:2] == b'PK'
-            format_type = "ZIP (Desktop)" if is_zip else "Binaire (Cloud)"
+            format_type = "ZIP (Desktop)" if is_zip else "Binary (Cloud)"
             
             return {
                 "is_zip": is_zip,
@@ -73,7 +73,7 @@ class MigrationTester:
         logger.info("🔍 Diagnostic du fichier...")
         diagnostic = self.diagnose_qvf(qvf_path)
         if not diagnostic:
-            result["error"] = "Échec diagnostic"
+            result["error"] = "Diagnostic failed"
             return result
         
         result["details"]["diagnostic"] = diagnostic
@@ -93,9 +93,7 @@ class MigrationTester:
     
     def test_zip_migration(self, qvf_path: Path):
         """Teste migration QVF format ZIP"""
-        logger.info
-
-("✅ Format ZIP détecté - Migration automatique possible")
+        logger.info("ZIP format detected - automatic migration available")
         
         output_subdir = self.output_dir / qvf_path.stem
         output_subdir.mkdir(exist_ok=True)
@@ -165,7 +163,7 @@ class MigrationTester:
                 "sources_found": sources_found,
                 "excel_files": [f.name for f in excel_files],
                 "csv_files": [f.name for f in csv_files],
-                "recommendation": "Utiliser generate_pq_from_sources.py"
+                "recommendation": "Use generate_pq_from_sources.py"
             }
         else:
             logger.warning("   ⚠️ Aucun fichier source trouvé")
@@ -173,7 +171,7 @@ class MigrationTester:
                 "success": False,
                 "migration_type": "blocked",
                 "sources_found": 0,
-                "recommendation": "Exporter QVF depuis Qlik Cloud au format Desktop"
+                "recommendation": "Export the QVF from Qlik Cloud in Desktop format"
             }
     
     def run_all_tests(self):
@@ -247,11 +245,11 @@ class MigrationTester:
         stats = data["statistics"]
         
         html_content = f"""<!DOCTYPE html>
-<html lang="fr">
+<html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Rapport Test Migration Qlik → Power BI</title>
+    <title>Qlik to Power BI Migration Test Report</title>
     <style>
         body {{
             font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
@@ -355,38 +353,38 @@ class MigrationTester:
 </head>
 <body>
     <div class="container">
-        <h1>🧪 Rapport Test Migration Qlik → Power BI</h1>
+        <h1>🧪 Qlik to Power BI Migration Test Report</h1>
         
         <p><strong>Date:</strong> {data["date"]}</p>
-        <p><strong>Durée:</strong> {data["duration_seconds"]:.2f} secondes</p>
+        <p><strong>Duration:</strong> {data["duration_seconds"]:.2f} seconds</p>
         
         <div class="stats">
             <div class="stat-card">
                 <div class="stat-value">{stats["total_files"]}</div>
-                <div class="stat-label">Fichiers Testés</div>
+                <div class="stat-label">Files Tested</div>
             </div>
             <div class="stat-card">
                 <div class="stat-value success">{stats["successful"]}</div>
-                <div class="stat-label">Succès</div>
+                <div class="stat-label">Succeeded</div>
             </div>
             <div class="stat-card">
                 <div class="stat-value failed">{stats["failed"]}</div>
-                <div class="stat-label">Échecs</div>
+                <div class="stat-label">Failed</div>
             </div>
             <div class="stat-card">
                 <div class="stat-value">{stats["success_rate"]}%</div>
-                <div class="stat-label">Taux de Réussite</div>
+                <div class="stat-label">Success Rate</div>
             </div>
         </div>
         
-        <h2>📋 Résultats Détaillés</h2>
+        <h2>📋 Detailed Results</h2>
         <div class="results">
 """
         
         for result in data["results"]:
             success_class = "success" if result["success"] else "failed"
             badge_class = "success" if result["success"] else "failed"
-            badge_text = "✅ Succès" if result["success"] else "❌ Échec"
+            badge_text = "✅ Succeeded" if result["success"] else "❌ Failed"
             
             diagnostic = result["details"].get("diagnostic", {})
             migration = result["details"].get("migration", {})
@@ -403,7 +401,7 @@ class MigrationTester:
                         <span class="detail-value">{diagnostic.get("format", "N/A")}</span>
                     </div>
                     <div class="detail-item">
-                        <span class="detail-label">Taille:</span>
+                        <span class="detail-label">Size:</span>
                         <span class="detail-value">{diagnostic.get("size_mb", 0):.2f} MB</span>
                     </div>
 """
@@ -411,7 +409,7 @@ class MigrationTester:
             if migration.get("time_seconds"):
                 html_content += f"""
                     <div class="detail-item">
-                        <span class="detail-label">Temps:</span>
+                        <span class="detail-label">Time:</span>
                         <span class="detail-value">{migration["time_seconds"]:.2f}s</span>
                     </div>
 """
@@ -427,7 +425,7 @@ class MigrationTester:
             if migration.get("recommendation"):
                 html_content += f"""
                     <div class="detail-item">
-                        <span class="detail-label">Recommandation:</span>
+                        <span class="detail-label">Recommendation:</span>
                         <span class="detail-value">{migration["recommendation"]}</span>
                     </div>
 """

@@ -43,16 +43,16 @@ VISUAL_TYPE_MAP = {
     # ── Bar charts ────────────────────────────────────────────
     "barchart": "clusteredBarChart",
     "bar": "clusteredBarChart",
-    "stackedbarchart": "stackedBarChart",
-    "stacked-bar": "stackedBarChart",
+    "stackedbarchart": "barChart",
+    "stacked-bar": "barChart",
     "100stackedbarchart": "hundredPercentStackedBarChart",
     "100-stacked-bar": "hundredPercentStackedBarChart",
 
     # ── Column charts ─────────────────────────────────────────
     "columnchart": "clusteredColumnChart",
     "column": "clusteredColumnChart",
-    "stackedcolumnchart": "stackedColumnChart",
-    "stacked-column": "stackedColumnChart",
+    "stackedcolumnchart": "columnChart",
+    "stacked-column": "columnChart",
     "100stackedcolumnchart": "hundredPercentStackedColumnChart",
     "100-stacked-column": "hundredPercentStackedColumnChart",
     "histogram": "clusteredColumnChart",
@@ -121,8 +121,9 @@ VISUAL_TYPE_MAP = {
     "calendar": "matrix",
 
     # ── KPI / Card / Gauge ────────────────────────────────────
-    "kpi": "card",
+    "kpi": "cardVisual",
     "card": "card",
+    "cardvisual": "cardVisual",
     "multirowcard": "multiRowCard",
     "multi-kpi": "multiRowCard",
     "gauge": "gauge",
@@ -153,6 +154,7 @@ VISUAL_TYPE_MAP = {
     "tabcontainer": "actionButton",
     "button": "actionButton",
     "actionbutton": "actionButton",
+    "pagenavigator": "pageNavigator",
 
     # ── Filter / Slicer ──────────────────────────────────────
     "filterpane": "slicer",
@@ -315,9 +317,9 @@ VISUAL_TYPE_MAP = {
 
     # ── PBI pass-through (already correct) ─────────────────
     "clusteredbarchart": "clusteredBarChart",
-    "stackedbarchart": "stackedBarChart",
+    "stackedbarchart": "barChart",
     "clusteredcolumnchart": "clusteredColumnChart",
-    "stackedcolumnchart": "stackedColumnChart",
+    "stackedcolumnchart": "columnChart",
     "piechart": "pieChart",
     "areachart": "areaChart",
     "stackedareachart": "stackedAreaChart",
@@ -581,14 +583,15 @@ def _build_sparkline_config(measure_name, table_name, date_column='Date',
 
 VISUAL_DATA_ROLES = {
     # (dimension_roles, measure_roles)
+    "cardVisual":                        ([], ["Data"]),
     "card":                              ([], ["Fields"]),
     "multiRowCard":                      ([], ["Values"]),
     "kpi":                               ([], ["Indicator", "TrendAxis"]),
-    "clusteredBarChart":                 (["Category"], ["Y"]),
-    "stackedBarChart":                   (["Category", "Series"], ["Y"]),
+    "clusteredBarChart":                 (["Category", "Series"], ["Y"]),
+    "barChart":                          (["Category", "Series"], ["Y"]),
     "hundredPercentStackedBarChart":     (["Category", "Series"], ["Y"]),
-    "clusteredColumnChart":              (["Category"], ["Y"]),
-    "stackedColumnChart":                (["Category", "Series"], ["Y"]),
+    "clusteredColumnChart":              (["Category", "Series"], ["Y"]),
+    "columnChart":                       (["Category", "Series"], ["Y"]),
     "hundredPercentStackedColumnChart":  (["Category", "Series"], ["Y"]),
     "lineChart":                         (["Category"], ["Y"]),
     "areaChart":                         (["Category"], ["Y"]),
@@ -606,8 +609,8 @@ VISUAL_DATA_ROLES = {
     "matrix":                            (["Rows", "Columns"], ["Values"]),
     "pivotTable":                        (["Rows", "Columns"], ["Values"]),
     "slicer":                            (["Values"], []),
-    "lineStackedColumnComboChart":       (["Category"], ["ColumnY", "LineY"]),
-    "lineClusteredColumnComboChart":     (["Category"], ["ColumnY", "LineY"]),
+    "lineStackedColumnComboChart":       (["Category"], ["Y", "Y2"]),
+    "lineClusteredColumnComboChart":     (["Category"], ["Y", "Y2"]),
     "map":                               (["Category", "Location"], ["Size", "Color"]),
     "filledMap":                         (["Location"], ["Color"]),
     "shapeMap":                          (["Location"], ["Color"]),
@@ -621,6 +624,7 @@ VISUAL_DATA_ROLES = {
     "textbox":                           ([], []),
     "image":                             ([], []),
     "actionButton":                      ([], []),
+    "pageNavigator":                     ([], []),
 }
 
 
@@ -652,7 +656,6 @@ def _get_config_template(visual_type):
                 "categoryAxis": [{"properties": {"show": _L("true")}}],
                 "valueAxis": [{"properties": {"show": _L("true")}}],
                 "legend": [{"properties": {"show": _L("false")}}],
-                "dataPoint": [{"properties": {"showAllDataPoints": _L("true")}}],
             },
         },
         "stackedBarChart": {
@@ -673,7 +676,6 @@ def _get_config_template(visual_type):
             "objects": {
                 "categoryAxis": [{"properties": {"show": _L("true")}}],
                 "valueAxis": [{"properties": {"show": _L("true")}}],
-                "dataPoint": [{"properties": {"showAllDataPoints": _L("true")}}],
             },
         },
         "stackedColumnChart": {
@@ -694,7 +696,6 @@ def _get_config_template(visual_type):
             "objects": {
                 "categoryAxis": [{"properties": {"show": _L("true")}}],
                 "valueAxis": [{"properties": {"show": _L("true")}}],
-                "dataPoint": [{"properties": {"showMarkers": _L("true")}}],
                 "legend": [{"properties": {"show": _L("false")}}],
             },
         },
@@ -1352,6 +1353,11 @@ def create_visual_container(worksheet, visual_id=None, x=10, y=10,
         )
         if query_state:
             visual_obj["query"] = {"queryState": query_state}
+            if (pbi_type in ('clusteredBarChart', 'clusteredColumnChart')
+                    and 'Series' in query_state):
+                visual_obj.setdefault('objects', {})['legend'] = [{
+                    'properties': {'show': _L('true')}
+                }]
     elif data_fields:
         # Legacy field-based projections
         projections = create_projections(worksheet)
@@ -1360,8 +1366,8 @@ def create_visual_container(worksheet, visual_id=None, x=10, y=10,
         visual_obj["prototypeQuery"] = proto_query
 
     # ── Title ─────────────────────────────────────────────────
-    visual_obj.setdefault("vcObjects", {})
-    visual_obj["vcObjects"]["title"] = [{
+    visual_obj.setdefault("visualContainerObjects", {})
+    visual_obj["visualContainerObjects"]["title"] = [{
         "properties": {
             "show": _L("true"),
             "text": _L(json.dumps(visual_name)),
@@ -1371,7 +1377,7 @@ def create_visual_container(worksheet, visual_id=None, x=10, y=10,
     # ── Subtitle ──────────────────────────────────────────────
     subtitle = worksheet.get('subtitle', '')
     if subtitle:
-        visual_obj["vcObjects"]["subTitle"] = [{
+        visual_obj["visualContainerObjects"]["subTitle"] = [{
             "properties": {
                 "show": _L("true"),
                 "text": _L(json.dumps(subtitle)),
@@ -1381,22 +1387,12 @@ def create_visual_container(worksheet, visual_id=None, x=10, y=10,
     # ── Conditional formatting (color by mode) ────────────────
     color_by = worksheet.get('colorBy', worksheet.get('color', {}))
     if isinstance(color_by, dict) and color_by.get('mode'):
-        mode = color_by['mode']
         visual_obj.setdefault("objects", {})
-        if mode in ('byMeasure', 'measure'):
-            visual_obj["objects"]["dataPoint"] = [{
-                "properties": {"showAllDataPoints": _L("true")}
-            }]
-        elif mode in ('byDimension', 'dimension'):
-            visual_obj["objects"].setdefault("dataPoint", [{}])
 
     # ── Conditional formatting rules (explicit) ───────────────
     cond_format = worksheet.get('conditionalFormatting', [])
     if cond_format:
         visual_obj.setdefault("objects", {})
-        visual_obj["objects"]["dataPoint"] = [{
-            "properties": {"showAllDataPoints": _L("true")}
-        }]
 
     # ── Visual-level filters ─────────────────────────────────
     viz_filters = worksheet.get('filters', [])
@@ -1578,13 +1574,8 @@ def create_visual_container(worksheet, visual_id=None, x=10, y=10,
 
     # ── Slicer sync group ─────────────────────────────────────
     if pbi_type == "slicer":
-        sync_group = worksheet.get('syncGroup', worksheet.get('filterScope', ''))
-        if sync_group:
-            container["syncGroup"] = {
-                "groupName": sync_group,
-                "syncField": True,
-                "syncFilters": True,
-            }
+        # This PBIR visual-container schema does not support a root syncGroup property.
+        pass
 
     # ── Cross-filtering behavior ──────────────────────────────
     interactions = worksheet.get('interactions', worksheet.get('crossFilter', {}))
@@ -1773,20 +1764,21 @@ def build_query_state(pbi_type, dimensions, measures, col_table_map,
     # ── Resolve measure projections ───────────────────────────
     meas_projections = []
     for meas in (measures or []):
-        measure_label = meas.get('label') or meas.get('name', 'Measure')
+        measure_name = meas.get('name', 'Measure')
+        measure_label = meas.get('label') or measure_name
 
         # Try named measure from BIM model
-        bim_info = measure_lookup.get(measure_label)
+        bim_info = measure_lookup.get(measure_name)
         if bim_info:
             tbl_name, _dax_expr = bim_info
             proj = {
                 "field": {
                     "Measure": {
                         "Expression": {"SourceRef": {"Entity": tbl_name}},
-                        "Property": measure_label,
+                        "Property": measure_name,
                     },
                 },
-                "queryRef": f"{tbl_name}.{measure_label}",
+                "queryRef": f"{tbl_name}.{measure_name}",
                 "nativeQueryRef": measure_label,
             }
             if measure_label:
@@ -1839,17 +1831,19 @@ def build_query_state(pbi_type, dimensions, measures, col_table_map,
             query_state["Values"] = {"projections": all_projs}
         return query_state if query_state else None
 
-    # Assign dimensions to dimension roles
-    for role_name in dim_roles:
-        if dim_projections:
-            query_state[role_name] = {"projections": list(dim_projections)}
+    # Bind each dimension to its corresponding role (Category, Series, etc.).
+    for role_index, role_name in enumerate(dim_roles):
+        if role_index < len(dim_projections):
+            query_state[role_name] = {"projections": [dim_projections[role_index]]}
 
-    # Assign measures to measure roles
-    for i, role_name in enumerate(meas_roles):
-        if i < len(meas_projections):
-            query_state[role_name] = {"projections": [meas_projections[i]]}
-        elif meas_projections:
-            query_state[role_name] = {"projections": [meas_projections[0]]}
+    # A single measure role accepts multiple series; multi-axis visuals map one
+    # measure to each role (Y, Y2, ...).
+    if len(meas_roles) == 1 and meas_projections:
+        query_state[meas_roles[0]] = {"projections": list(meas_projections)}
+    else:
+        for i, role_name in enumerate(meas_roles):
+            if i < len(meas_projections):
+                query_state[role_name] = {"projections": [meas_projections[i]]}
 
     return query_state if query_state else None
 

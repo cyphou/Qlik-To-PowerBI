@@ -189,7 +189,7 @@ class QlikVariableMigrator:
             name=var.name,
             value=value,
             parameter_type=param_type,
-            description=var.description or f"Migré depuis variable Qlik: {var.name}"
+            description=var.description or f"Migrated from Qlik variable: {var.name}"
         )
         
         # Générer aussi une mesure DAX si nécessaire

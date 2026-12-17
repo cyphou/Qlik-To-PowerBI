@@ -240,17 +240,17 @@ class TestExpandedVisualMappings(unittest.TestCase):
 
     def test_all_values_are_valid_pbi_types(self):
         valid_types = {
-            'clusteredBarChart', 'stackedBarChart', 'hundredPercentStackedBarChart',
-            'clusteredColumnChart', 'stackedColumnChart', 'hundredPercentStackedColumnChart',
+            'clusteredBarChart', 'stackedBarChart', 'barChart', 'hundredPercentStackedBarChart',
+            'clusteredColumnChart', 'stackedColumnChart', 'columnChart', 'hundredPercentStackedColumnChart',
             'lineChart', 'areaChart', 'stackedAreaChart', 'hundredPercentStackedAreaChart',
             'lineStackedColumnComboChart', 'lineClusteredColumnComboChart',
             'pieChart', 'donutChart', 'funnel', 'scatterChart',
             'map', 'filledMap', 'shapeMap', 'azureMap',
             'tableEx', 'pivotTable', 'matrix',
-            'card', 'multiRowCard', 'gauge',
+            'card', 'cardVisual', 'multiRowCard', 'gauge',
             'treemap', 'sunburst', 'decompositionTree',
             'waterfallChart', 'boxAndWhisker', 'bulletChart',
-            'textbox', 'image', 'actionButton',
+            'textbox', 'image', 'actionButton', 'pageNavigator',
             'slicer', 'wordCloud', 'ribbonChart',
         }
         for key, value in self.map.items():

@@ -281,6 +281,17 @@ class TestColumnTypeSteps:
         q = generate_m_query(ds)
         assert "TransformColumnTypes" in q or "Int64" in q
 
+    def test_csv_uses_adapter_datatype_key(self):
+        ds = {"connectionType": "csv", "tableName": "Employees",
+              "connection": {"path": "employees.csv"},
+              "columns": [{"name": "Salary", "datatype": "integer"},
+                          {"name": "Month", "datatype": "date"},
+                          {"name": "Name", "datatype": "string"}]}
+        query = generate_m_query(ds)
+        assert '{"Salary", Int64.Type}' in query
+        assert '{"Month", type date}' in query
+        assert '{"Name", type text}' in query
+
     def test_no_columns_no_type_step(self):
         ds = {"connectionType": "excel", "tableName": "T",
               "connection": {"path": "test.xlsx"}, "columns": []}

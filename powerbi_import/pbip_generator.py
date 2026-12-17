@@ -341,6 +341,12 @@ class PowerBIProjectGenerator:
         pos = obj.get('position', {})
         visual_type = ws_data.get('chart_type', 'clusteredBarChart') if ws_data else 'clusteredBarChart'
         ws_name = obj.get('worksheetName', '')
+        if visual_type == 'card' and ws_data:
+            measure_fields = {self._clean_field_name(field.get('name', ''))
+                              for field in ws_data.get('fields', [])
+                              if self._is_measure_field(self._clean_field_name(field.get('name', '')))}
+            if len(measure_fields) > 1:
+                visual_type = 'cardVisual'
 
         # Validate scatter chart: needs at least one measure for X/Y axes.
         # Circle/Shape marks sometimes produce scatterChart but lack measures.
@@ -368,7 +374,7 @@ class PowerBIProjectGenerator:
 
         # Add query if fields are available
         if ws_data and ws_data.get('fields'):
-            query = self._build_visual_query(ws_data)
+            query = self._build_visual_query({**ws_data, 'chart_type': visual_type})
             if query:
                 visual_json["visual"]["query"] = query
                 # Apply sort state from extraction
@@ -417,8 +423,27 @@ class PowerBIProjectGenerator:
                         query["queryState"] = query.get("queryState", {})
                         query["sortDefinition"] = {"sort": [sort_entry]}
 
+        if visual_type in ('card', 'cardVisual') and 'query' not in visual_json['visual']:
+            logger.warning("Visual '%s' has no model bindings; emitting a migration placeholder", ws_name)
+            message = f"Not converted: {ws_name or 'unnamed visual'} (no model bindings)"
+            paragraphs = [{"textRuns": [{"value": message}]}]
+            visual_json['visual'] = {
+                'visualType': 'textbox',
+                'objects': {'general': [{'properties': {'paragraphs': _L(json.dumps(paragraphs))}}]},
+            }
+            _write_json(os.path.join(visual_dir, 'visual.json'), visual_json, ensure_ascii=False)
+            if ws_data and ws_name and hasattr(self, '_source_visual_map'):
+                self._source_visual_map.append({'source_name': ws_name, 'visual_id': visual_id})
+            return
+
         # Visual objects: title + encodings
         visual_objects = self._build_visual_objects(ws_name, ws_data, visual_type)
+        container_objects = {}
+        for key in ('title', 'subTitle', 'background', 'border', 'padding', 'dropShadow'):
+            if key in visual_objects:
+                container_objects[key] = visual_objects.pop(key)
+        if container_objects:
+            visual_json["visual"]["visualContainerObjects"] = container_objects
         visual_json["visual"]["objects"] = visual_objects
 
         # Visual filters
@@ -455,8 +480,8 @@ class PowerBIProjectGenerator:
                 if pad_key in obj_padding:
                     pad_props[side] = _L(f"{obj_padding[pad_key]}D")
             if pad_props:
-                visual_json["visual"].setdefault("objects", {})
-                visual_json["visual"]["objects"]["padding"] = [{"properties": pad_props}]
+                visual_json["visual"].setdefault("visualContainerObjects", {})
+                visual_json["visual"]["visualContainerObjects"]["padding"] = [{"properties": pad_props}]
             # Apply border if extracted
             if obj_padding.get('border_style') and obj_padding['border_style'] != 'none':
                 border_props = {
@@ -466,8 +491,8 @@ class PowerBIProjectGenerator:
                     border_props["color"] = {
                         "solid": {"color": _L(f"'{obj_padding['border_color']}'")}
                     }
-                visual_json["visual"].setdefault("objects", {})
-                visual_json["visual"]["objects"]["border"] = [{"properties": border_props}]
+                visual_json["visual"].setdefault("visualContainerObjects", {})
+                visual_json["visual"]["visualContainerObjects"]["border"] = [{"properties": border_props}]
 
         _write_json(os.path.join(visual_dir, 'visual.json'), visual_json, ensure_ascii=False)
         if ws_data and ws_name and hasattr(self, '_source_visual_map'):
@@ -846,25 +871,27 @@ class PowerBIProjectGenerator:
 
         # Add custom theme reference if theme data was found
         if theme_data:
+            theme_filename = f"QlikMigrationTheme-{uuid.uuid4().hex[:8]}.json"
+            custom_theme['name'] = theme_filename
             report_json["resourcePackages"].append({
-                "name": "MigrationTheme",
-                "type": "CustomTheme",
+                "name": "RegisteredResources",
+                "type": "RegisteredResources",
                 "items": [
                     {
-                        "name": "QlikMigrationTheme",
-                        "path": "RegisteredResources/QlikMigrationTheme.json",
+                        "name": theme_filename,
+                        "path": theme_filename,
                         "type": "CustomTheme"
                     }
                 ]
             })
             report_json["themeCollection"]["customTheme"] = {
-                "name": "QlikMigrationTheme",
+                "name": theme_filename,
                 "reportVersionAtImport": {
                     "visual": "1.8.50",
                     "report": "2.0.50",
                     "page": "1.3.50"
                 },
-                "type": "CustomTheme"
+                "type": "RegisteredResources"
             }
         
         # Source parameters are inlined as constant values in DAX
@@ -896,8 +923,8 @@ class PowerBIProjectGenerator:
         
         # Write custom theme file if theme data was found
         if theme_data:
-            res_dir = os.path.join(def_dir, 'RegisteredResources')
-            _write_json(os.path.join(res_dir, 'QlikMigrationTheme.json'), custom_theme)
+            res_dir = os.path.join(report_dir, 'StaticResources', 'RegisteredResources')
+            _write_json(os.path.join(res_dir, theme_filename), custom_theme)
         
         # 4. Create pages with visuals
         pages_dir = os.path.join(def_dir, 'pages')
@@ -1516,6 +1543,11 @@ class PowerBIProjectGenerator:
                 query_state["TargetValue"] = self._make_projection(mea_fields[1])
             if dim_fields:
                 query_state["Category"] = self._make_projection(dim_fields[0])
+        elif visual_type == 'cardVisual':
+            if mea_fields:
+                query_state["Data"] = {
+                    "projections": [self._make_projection_entry(field) for field in mea_fields]
+                }
         elif visual_type in ('card', 'multiRowCard'):
             # Card: measures → Values
             all_fields = mea_fields if mea_fields else dim_fields
@@ -1523,20 +1555,30 @@ class PowerBIProjectGenerator:
                 query_state["Values"] = {
                     "projections": [self._make_projection_entry(f) for f in all_fields[:6]]
                 }
-        elif visual_type in ('pieChart', 'donutChart', 'funnel', 'treemap'):
-            # Pie/Donut/Funnel/Treemap: dim → Category, measure → Values
+        elif visual_type == 'treemap':
+            if dim_fields:
+                query_state["Group"] = self._make_projection(dim_fields[0])
+            if len(dim_fields) >= 2:
+                query_state["Details"] = self._make_projection(dim_fields[1])
+            if mea_fields:
+                query_state["Values"] = self._make_projection(mea_fields[0])
+        elif visual_type == 'slicer':
+            if dim_fields:
+                query_state["Values"] = self._make_projection(dim_fields[0])
+        elif visual_type in ('pieChart', 'donutChart', 'funnel'):
+            # Pie/Donut/Funnel: dim → Category, measure → Y
             if dim_fields:
                 query_state["Category"] = self._make_projection(dim_fields[0])
             if mea_fields:
                 query_state["Y"] = self._make_projection(mea_fields[0])
         elif visual_type in ('lineClusteredColumnComboChart', 'lineStackedColumnComboChart'):
-            # Combo: dim → Category, first measure → ColumnY, second → LineY
+            # Combo: dim → Category, first measure → Y, second → Y2
             if dim_fields:
                 query_state["Category"] = self._make_projection(dim_fields[0])
             if mea_fields:
-                query_state["ColumnY"] = self._make_projection(mea_fields[0])
+                query_state["Y"] = self._make_projection(mea_fields[0])
             if len(mea_fields) >= 2:
-                query_state["LineY"] = self._make_projection(mea_fields[1])
+                query_state["Y2"] = self._make_projection(mea_fields[1])
         elif visual_type == 'waterfallChart':
             # Waterfall: dim → Category, measure → Y, optional breakdown
             if dim_fields:

@@ -30,6 +30,22 @@ def generator(tmp_dir):
     return PowerBIProjectGenerator(output_dir=tmp_dir)
 
 
+def test_unbound_card_emits_explicit_placeholder(generator, tmp_dir):
+    visuals_dir = os.path.join(tmp_dir, 'visuals')
+    generator._source_visual_map = []
+    generator._create_visual_worksheet(
+        visuals_dir, {'chart_type': 'card', 'fields': []},
+        {'worksheetName': 'Missing source visual', 'position': {'x': 10, 'y': 20, 'w': 100, 'h': 80}},
+        1, 1, 0, [], {},
+    )
+    visual_id = generator._source_visual_map[0]['visual_id']
+    with open(os.path.join(visuals_dir, visual_id, 'visual.json'), encoding='utf-8') as file:
+        visual = json.load(file)
+    assert visual['visual']['visualType'] == 'textbox'
+    assert 'Not converted: Missing source visual' in json.dumps(visual)
+    assert visual['position']['x'] == 10
+
+
 def _minimal_objects():
     """Minimal converted_objects dict with one table + one measure."""
     return {
@@ -147,6 +163,22 @@ def _multi_table_objects():
 
 class TestProjectStructure:
     """Verify the overall .pbip project structure."""
+
+    def test_source_palette_is_registered_as_custom_theme(self, generator):
+        objects = _minimal_objects()
+        objects['dashboards'][0]['theme'] = {'colors': ['#123456', '#ABCDEF']}
+        project = generator.generate_project('TestReport', objects)
+        report_dir = os.path.join(project, 'TestReport.Report')
+        with open(os.path.join(report_dir, 'definition', 'report.json'), encoding='utf-8') as file:
+            report = json.load(file)
+        theme = report['themeCollection']['customTheme']
+        assert theme['type'] == 'RegisteredResources'
+        with open(os.path.join(report_dir, 'StaticResources', 'RegisteredResources', theme['name']), encoding='utf-8') as file:
+            payload = json.load(file)
+        assert payload['name'] == theme['name']
+        assert payload['dataColors'][:2] == ['#123456', '#ABCDEF']
+        resources = next(package for package in report['resourcePackages'] if package['name'] == 'RegisteredResources')
+        assert resources['items'][0]['path'] == theme['name']
 
     def test_default_page_records_source_visual_identity(self, generator, tmp_dir):
         objects = _minimal_objects()

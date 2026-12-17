@@ -1,0 +1,263 @@
+{
+  "version": 1,
+  "measure_table": "Employees",
+  "page_navigator": true,
+  "theme": {
+    "name": "QlikServerDark",
+    "dataColors": ["#15CAB7", "#F6B53E", "#E85E77", "#EF8B5A", "#6A6CB6", "#287E8F", "#3E869C"],
+    "background": "#1C2251",
+    "foreground": "#FFFFFF",
+    "firstLevelElements": "#FFFFFF",
+    "secondLevelElements": "#E5EAF4",
+    "thirdLevelElements": "#2A417D",
+    "fourthLevelElements": "#D2D9E7",
+    "secondaryBackground": "#2A417D",
+    "tableAccent": "#15CAB7",
+    "good": "#15CAB7",
+    "neutral": "#F6B53E",
+    "bad": "#E85E77",
+    "textClasses": {
+      "label": {"fontFace": "Source Sans Pro", "fontSize": 10, "color": "#FFFFFF"},
+      "title": {"fontFace": "Source Sans Pro", "fontSize": 13, "color": "#FFFFFF", "bold": true},
+      "header": {"fontFace": "Source Sans Pro", "fontSize": 12, "color": "#FFFFFF", "bold": true},
+      "callout": {"fontFace": "Source Sans Pro", "fontSize": 34, "color": "#FFFFFF"}
+    },
+    "visualStyles": {
+      "*": {"*": {
+        "background": [{"show": true, "color": {"solid": {"color": "#2A417D"}}, "transparency": 0}],
+        "title": [{"show": true, "fontFamily": "'Source Sans Pro'", "fontSize": 12, "fontColor": {"solid": {"color": "#FFFFFF"}}}],
+        "legend": [{"show": true, "labelColor": {"solid": {"color": "#FFFFFF"}}}]
+      }}
+    }
+  },
+  "page_style": {
+    "background": "#1C2251",
+    "outspace": "#1C2251",
+    "filter_pane": {"background": "#2A417D", "applied": "#2A417D", "input": "#1C2251", "foreground": "#FFFFFF", "border": "#42608F", "accent": "#15CAB7", "font": "Source Sans Pro"}
+  },
+  "add_measures": [
+    {
+      "table": "Employees",
+      "name": "Average Female Salary",
+      "expression": "CALCULATE(AVERAGE('Employees'[Salary]), 'Employees'[Gender] = \"Female\")",
+      "formatString": "\"$\"#,0",
+      "displayFolder": "Measures"
+    },
+    {
+      "table": "Employees",
+      "name": "Gender Gap",
+      "expression": "DIVIDE([Average Female Salary] - [Avg Male Compensation], [Avg Male Compensation])",
+      "formatString": "0.0%",
+      "displayFolder": "Measures"
+    },
+    {
+      "table": "Employees",
+      "name": "Average Salary Difference",
+      "expression": "[Average Female Salary] - [Avg Male Compensation]",
+      "formatString": "\"$\"#,0",
+      "displayFolder": "Measures"
+    },
+    {
+      "table": "Employees",
+      "name": "Ethnic Employees Ratio",
+      "expression": "DIVIDE([# of Employees], CALCULATE([# of Employees], REMOVEFILTERS('Employees'[Ethnic Group])))",
+      "formatString": "0.0%",
+      "displayFolder": "Measures"
+    },
+    {
+      "table": "Employees",
+      "name": "# of Courses",
+      "expression": "DISTINCTCOUNT('Courses'[Course_ID])",
+      "formatString": "#,0",
+      "displayFolder": "Measures"
+    },
+    {
+      "table": "Employees",
+      "name": "Training Completion by Employee",
+      "expression": "CALCULATE(SUM('Training'[# Program Completion]), TREATAS(VALUES('Employees'[Employee_ID]), 'Training'[Employee_ID]))",
+      "formatString": "#,0",
+      "displayFolder": "Measures"
+    },
+    {
+      "table": "Employees",
+      "name": "Training Hours by Employee",
+      "expression": "CALCULATE(SUM('Training'[Training Hours]), TREATAS(VALUES('Employees'[Employee_ID]), 'Training'[Employee_ID]))",
+      "formatString": "#,0",
+      "displayFolder": "Measures"
+    },
+    {
+      "table": "Employees",
+      "name": "Training Cost by Employee",
+      "expression": "CALCULATE(SUM('Training'[Training Cost]), TREATAS(VALUES('Employees'[Employee_ID]), 'Training'[Employee_ID]))",
+      "formatString": "\"$\"#,0",
+      "displayFolder": "Measures"
+    },
+    {
+      "table": "Employees",
+      "name": "Training Records by Employee",
+      "expression": "CALCULATE(COUNTROWS('Training'), TREATAS(VALUES('Employees'[Employee_ID]), 'Training'[Employee_ID]))",
+      "formatString": "#,0",
+      "displayFolder": "Measures"
+    },
+    {
+      "table": "Employees",
+      "name": "Employee Satisfaction by Employee",
+      "expression": "CALCULATE(AVERAGE('Survey'[Score]), TREATAS(VALUES('Employees'[Employee_ID]), 'Survey'[Employee_ID]))",
+      "formatString": "0.0%",
+      "displayFolder": "Measures"
+    }
+  ],
+  "format_overrides": [
+    {"table": "Employees", "name": "# of Employees", "formatString": "#,0"},
+    {"table": "Employees", "name": "# of Women", "formatString": "#,0"},
+    {"table": "Employees", "name": "# of Males", "formatString": "#,0"},
+    {"table": "Employees", "name": "Total New Hires", "formatString": "#,0"},
+    {"table": "Employees", "name": "Terminations", "formatString": "#,0"},
+    {"table": "Employees", "name": "Women Employees Ratio", "formatString": "0.0%"},
+    {"table": "Employees", "name": "Employee Satisfaction Ratio", "formatString": "0.0%"},
+    {"table": "Employees", "name": "Training Completion Ratio", "formatString": "0.0%"},
+    {"table": "Employees", "name": "Completed Training ratio", "formatString": "0.0%"},
+    {"table": "Employees", "name": "New Hires ratio", "formatString": "0.0%"},
+    {"table": "Employees", "name": "Terminations Ratio", "formatString": "0.0%"},
+    {"table": "Employees", "name": "Avg Compensation", "formatString": "\"$\"#,0"},
+    {"table": "Employees", "name": "Avg Male Compensation", "formatString": "\"$\"#,0"},
+    {"table": "Employees", "name": "Avg Female Compensation", "formatString": "\"$\"#,0"},
+    {"table": "Employees", "name": "Wages Amount", "formatString": "\"$\"#,0"},
+    {"table": "Employees", "name": "Training Cost (Total)", "formatString": "\"$\"#,0"},
+    {"table": "Employees", "name": "Training Cost (Avg)", "formatString": "\"$\"#,0.00"},
+    {"table": "Employees", "name": "Training Hours (Total)", "formatString": "#,0"},
+    {"table": "Employees", "name": "Training Hours (Avg)", "formatString": "#,0.0"},
+    {"table": "Employees", "name": "Training Completion", "formatString": "#,0"}
+  ],
+  "pages": [
+    {
+      "name": "Dashboard",
+      "filters": [
+        {"type": "slicer", "title": "Country", "dimensions": [{"table": "Employees", "field": "Country"}]},
+        {"type": "slicer", "title": "Job Family", "dimensions": [{"table": "Employees", "field": "Job Family"}]},
+        {"type": "slicer", "title": "Gender", "dimensions": [{"table": "Employees", "field": "Gender"}]},
+        {"type": "slicer", "title": "Month", "dimensions": [{"table": "Employees", "field": "Month"}]}
+      ],
+      "visuals": [
+        {"type": "cardVisual", "title": "Employees", "style": {"fill": "#287E8F", "text": "#FFFFFF"}, "measures": [{"name": "# of Employees", "label": "Employees"}]},
+        {"type": "cardVisual", "title": "New Hires", "style": {"fill": "#F6B53E", "text": "#FFFFFF"}, "measures": [{"name": "Total New Hires", "label": "New Hires"}]},
+        {"type": "cardVisual", "title": "Terminations", "style": {"fill": "#F6B53E", "text": "#FFFFFF"}, "measures": [{"name": "Terminations", "label": "Terms"}]},
+        {"type": "cardVisual", "title": "Women", "style": {"fill": "#E85E77", "text": "#FFFFFF"}, "measures": [{"name": "Women Employees Ratio", "label": "Women %"}]},
+        {"type": "cardVisual", "title": "Wages", "style": {"fill": "#EF8B5A", "text": "#FFFFFF"}, "measures": [{"name": "Wages Amount", "label": "Wages"}]},
+        {"type": "cardVisual", "title": "Average Compensation", "style": {"fill": "#EF8B5A", "text": "#FFFFFF"}, "measures": [{"name": "Avg Compensation", "label": "Avg Salary"}]},
+        {"type": "clusteredBarChart", "title": "Employees by Country", "dimensions": [{"table": "Employees", "field": "Country"}], "measures": ["# of Employees"]},
+        {"type": "clusteredBarChart", "title": "Employees by Job", "dimensions": [{"table": "Employees", "field": "Job"}], "measures": ["# of Employees"]},
+        {"type": "lineChart", "title": "Compensation over Time", "dimensions": [{"table": "Employees", "field": "Month"}], "measures": ["Wages Amount"]},
+        {"type": "lineChart", "title": "New Hires and Terminations", "dimensions": [{"table": "Employees", "field": "Month"}], "measures": ["Total New Hires", "Terminations"]}
+      ]
+    },
+    {
+      "name": "Gender Salary Comparison",
+      "filters": [
+        {"type": "slicer", "title": "Country", "dimensions": [{"table": "Employees", "field": "Country"}]},
+        {"type": "slicer", "title": "Job Family", "dimensions": [{"table": "Employees", "field": "Job Family"}]},
+        {"type": "slicer", "title": "Gender", "dimensions": [{"table": "Employees", "field": "Gender"}]},
+        {"type": "slicer", "title": "Month", "dimensions": [{"table": "Employees", "field": "Month"}]}
+      ],
+      "visuals": [
+        {"type": "cardVisual", "title": "Women Employees", "measures": [{"name": "Women Employees Ratio", "label": "Women %"}]},
+        {"type": "cardVisual", "title": "Gender Gap", "measures": [{"name": "Gender Gap", "label": "Gender Gap"}]},
+        {"type": "cardVisual", "title": "Average Salary Difference", "measures": [{"name": "Average Salary Difference", "label": "Salary Diff"}]},
+        {"type": "cardVisual", "title": "Average Female Salary", "measures": [{"name": "Average Female Salary", "label": "Female Avg"}]},
+        {"type": "clusteredBarChart", "title": "Average Compensation by Gender", "dimensions": [{"table": "Employees", "field": "Gender"}], "measures": ["Avg Compensation"]},
+        {"type": "clusteredBarChart", "title": "Average Compensation by Management Position", "dimensions": [{"table": "Employees", "field": "Position1"}, {"table": "Employees", "field": "Gender"}], "measures": ["Avg Compensation"]},
+        {"type": "clusteredBarChart", "title": "Average Compensation by Tenure", "dimensions": [{"table": "Employees", "field": "Tenure Group"}, {"table": "Employees", "field": "Gender"}], "measures": ["Avg Compensation"]},
+        {"type": "clusteredBarChart", "title": "Average Compensation by Country", "dimensions": [{"table": "Employees", "field": "Country"}, {"table": "Employees", "field": "Gender"}], "measures": ["Avg Compensation"]}
+      ]
+    },
+    {
+      "name": "Demographics",
+      "filters": [
+        {"type": "slicer", "title": "Country", "dimensions": [{"table": "Employees", "field": "Country"}]},
+        {"type": "slicer", "title": "Job Family", "dimensions": [{"table": "Employees", "field": "Job Family"}]},
+        {"type": "slicer", "title": "Gender", "dimensions": [{"table": "Employees", "field": "Gender"}]},
+        {"type": "slicer", "title": "Month", "dimensions": [{"table": "Employees", "field": "Month"}]}
+      ],
+      "visuals": [
+        {"type": "donutChart", "title": "Employees by Gender", "dimensions": [{"table": "Employees", "field": "Gender"}], "measures": ["# of Employees"]},
+        {"type": "stacked-bar", "title": "Employees by Ethnic Group and Gender", "dimensions": [{"table": "Employees", "field": "Ethnic Group"}, {"table": "Employees", "field": "Gender"}], "measures": ["# of Employees"]},
+        {"type": "stacked-bar", "title": "Employees by Country and Gender", "dimensions": [{"table": "Employees", "field": "Country"}, {"table": "Employees", "field": "Gender"}], "measures": ["# of Employees"]},
+        {"type": "stacked-column", "title": "Age Distribution by Gender", "dimensions": [{"table": "Employees", "field": "Age Group"}, {"table": "Employees", "field": "Gender"}], "measures": ["# of Employees"]},
+        {"type": "stacked-bar", "title": "Employees by Job Family and Gender", "dimensions": [{"table": "Employees", "field": "Job Family"}, {"table": "Employees", "field": "Gender"}], "measures": ["# of Employees"]}
+      ]
+    },
+    {
+      "name": "Women in the Workforce",
+      "filters": [
+        {"type": "slicer", "title": "Country", "dimensions": [{"table": "Employees", "field": "Country"}]},
+        {"type": "slicer", "title": "Job Family", "dimensions": [{"table": "Employees", "field": "Job Family"}]},
+        {"type": "slicer", "title": "Gender", "dimensions": [{"table": "Employees", "field": "Gender"}]},
+        {"type": "slicer", "title": "Month", "dimensions": [{"table": "Employees", "field": "Month"}]}
+      ],
+      "visuals": [
+        {"type": "cardVisual", "title": "Women Employees", "measures": [{"name": "Women Employees Ratio", "label": "Women %"}]},
+        {"type": "cardVisual", "title": "Women Count", "measures": [{"name": "# of Women", "label": "Women"}]},
+        {"type": "cardVisual", "title": "Average Female Salary", "measures": [{"name": "Average Female Salary", "label": "Female Avg"}]},
+        {"type": "cardVisual", "title": "Gender Gap", "measures": [{"name": "Gender Gap", "label": "Gender Gap"}]},
+        {"type": "clusteredBarChart", "title": "Women by Job Role", "dimensions": [{"table": "Employees", "field": "Job"}], "measures": ["Women Employees Ratio"]},
+        {"type": "clusteredBarChart", "title": "Women by Country", "dimensions": [{"table": "Employees", "field": "Country"}], "measures": ["Women Employees Ratio"]},
+        {"type": "clusteredBarChart", "title": "Women in Management Positions", "dimensions": [{"table": "Employees", "field": "Position1"}], "measures": ["Women Employees Ratio"]},
+        {"type": "tableEx", "title": "Women by Job Family", "dimensions": [{"table": "Employees", "field": "Job Family"}], "measures": ["Women Employees Ratio", "# of Women"]}
+      ]
+    },
+    {
+      "name": "Employee Performance",
+      "filters": [
+        {"type": "slicer", "title": "Country", "dimensions": [{"table": "Employees", "field": "Country"}]},
+        {"type": "slicer", "title": "Job Family", "dimensions": [{"table": "Employees", "field": "Job Family"}]},
+        {"type": "slicer", "title": "Gender", "dimensions": [{"table": "Employees", "field": "Gender"}]},
+        {"type": "slicer", "title": "Month", "dimensions": [{"table": "Employees", "field": "Month"}]}
+      ],
+      "visuals": [
+        {"type": "cardVisual", "title": "Total Wages", "measures": ["Wages Amount"]},
+        {"type": "cardVisual", "title": "Average Compensation", "measures": ["Avg Compensation"]},
+        {"type": "cardVisual", "title": "Employee Satisfaction", "measures": [{"name": "Employee Satisfaction by Employee", "label": "Satisfaction"}]},
+        {"type": "stacked-column", "title": "Employees by Rating and Gender", "dimensions": [{"table": "Employees", "field": "Band"}, {"table": "Employees", "field": "Gender"}], "measures": ["# of Employees"]},
+        {"type": "lineStackedColumnComboChart", "title": "Employees and Compensation by Rating", "dimensions": [{"table": "Employees", "field": "Band"}], "measures": ["# of Employees", "Avg Compensation"]},
+        {"type": "donutChart", "title": "Satisfaction by Question Type", "dimensions": [{"table": "Survey", "field": "Question Type"}], "measures": ["Total Score"]},
+        {"type": "tableEx", "title": "Workforce Summary", "dimensions": [{"table": "Employees", "field": "Job Family"}, {"table": "Employees", "field": "Band"}, {"table": "Employees", "field": "Gender"}], "measures": ["# of Employees", "Avg Compensation"]}
+      ]
+    },
+    {
+      "name": "Employee Development",
+      "filters": [
+        {"type": "slicer", "title": "Country", "dimensions": [{"table": "Employees", "field": "Country"}]},
+        {"type": "slicer", "title": "Job Family", "dimensions": [{"table": "Employees", "field": "Job Family"}]},
+        {"type": "slicer", "title": "Gender", "dimensions": [{"table": "Employees", "field": "Gender"}]},
+        {"type": "slicer", "title": "Month", "dimensions": [{"table": "Employees", "field": "Month"}]}
+      ],
+      "visuals": [
+        {"type": "cardVisual", "title": "Employees", "measures": [{"name": "# of Employees", "label": "Employees"}]},
+        {"type": "cardVisual", "title": "Courses", "measures": [{"name": "# of Courses", "label": "Courses"}]},
+        {"type": "cardVisual", "title": "Completed Training", "measures": [{"name": "Training Completion", "label": "Completed"}]},
+        {"type": "cardVisual", "title": "Completion Ratio", "measures": [{"name": "Completed Training ratio", "label": "Completed %"}]},
+        {"type": "cardVisual", "title": "Training Hours", "measures": [{"name": "Training Hours (Total)", "label": "Hours"}]},
+        {"type": "cardVisual", "title": "Training Cost", "measures": [{"name": "Training Cost (Total)", "label": "Cost"}]},
+        {"type": "clusteredBarChart", "title": "Training Completion by Course", "dimensions": [{"table": "Courses", "field": "Course"}], "measures": ["Training Completion"]},
+        {"type": "clusteredBarChart", "title": "Training Hours by Course Type", "dimensions": [{"table": "Courses", "field": "Course Type"}], "measures": ["Training Hours (Total)"]},
+        {"type": "clusteredBarChart", "title": "Training Progress by Department", "dimensions": [{"table": "Employees", "field": "Job Family"}], "measures": ["Training Completion by Employee"]},
+        {"type": "tableEx", "title": "Training Summary by Department", "dimensions": [{"table": "Employees", "field": "Job Family"}], "measures": ["Training Records by Employee", "Training Completion by Employee", "Training Hours by Employee", "Training Cost by Employee"]}
+      ]
+    },
+    {
+      "name": "Ethnic Diversity",
+      "filters": [
+        {"type": "slicer", "title": "Country", "dimensions": [{"table": "Employees", "field": "Country"}]},
+        {"type": "slicer", "title": "Job Family", "dimensions": [{"table": "Employees", "field": "Job Family"}]},
+        {"type": "slicer", "title": "Gender", "dimensions": [{"table": "Employees", "field": "Gender"}]},
+        {"type": "slicer", "title": "Month", "dimensions": [{"table": "Employees", "field": "Month"}]}
+      ],
+      "visuals": [
+        {"type": "donutChart", "title": "Employees by Ethnic Group", "dimensions": [{"table": "Employees", "field": "Ethnic Group"}], "measures": ["# of Employees"]},
+        {"type": "stacked-bar", "title": "Employees by Country and Ethnic Group", "dimensions": [{"table": "Employees", "field": "Country"}, {"table": "Employees", "field": "Ethnic Group"}], "measures": ["# of Employees"]},
+        {"type": "clusteredBarChart", "title": "Average Compensation by Country and Ethnicity", "dimensions": [{"table": "Employees", "field": "Country"}, {"table": "Employees", "field": "Ethnic Group"}], "measures": ["Avg Compensation"]},
+        {"type": "tableEx", "title": "Ethnic Diversity Summary", "dimensions": [{"table": "Employees", "field": "Ethnic Group"}], "measures": ["# of Employees", "Ethnic Employees Ratio", "Avg Compensation"]}
+      ]
+    }
+  ]
+}

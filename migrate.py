@@ -690,13 +690,20 @@ def run_migration_report(report_name, output_dir=None):
 
         # Add visuals as worksheets
         if visualizations:
+            from qlik_export.format_adapter import _QLIK_CHART_TYPE_MAP
             worksheets = []
             for viz in visualizations:
+                settings = viz.get('settings', {})
+                color = settings.get('color', {}) if isinstance(settings, dict) else {}
                 worksheets.append({
                     'name': viz.get('title', viz.get('name', '')),
                     'chart_type': viz.get('type', ''),
+                    'mark_type': viz.get('type', ''),
+                    'dimensions': viz.get('dimensions', []),
+                    'measures': viz.get('measures', []),
+                    'unconverted_color_expression': bool(color.get('colorExpression')) if isinstance(color, dict) else False,
                 })
-            report.add_visuals(worksheets)
+            report.add_visuals(worksheets, _QLIK_CHART_TYPE_MAP)
 
         # Add variables as parameters
         if variables:
