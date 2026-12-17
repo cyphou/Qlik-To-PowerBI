@@ -131,6 +131,17 @@ the migrated results match Qlik. Inspect repair actions and independently test
 the model, data and visuals before relying on a migration. See the
 [Deterministic Migration Guide](docs/guides/DETERMINISTIC_MIGRATION.md).
 
+### QVD Source Extraction
+
+The optional PyQvd reader can export literal QVD sources referenced by a QVF
+load script. Install it with `python -m pip install -e ".[qvd]"`, then run
+`python -m qlik_export.qvd_extractor --qvf app.qvf --qvd-dir ./data --output-dir ./qvd-export`.
+Map each `lib://` connection explicitly with `--lib-map CONNECTION=LOCAL_DIRECTORY`.
+The extractor exports QVD contents only; it does not execute Qlik filters,
+joins, aliases or transformations. Dual values are rejected by default unless
+`--value-policy text` or `--value-policy number` is chosen. See
+[QVD examples and extraction notes](examples/qvd/README.md).
+
 ### Qlik Engine CSV Exports
 
 For a single QVF loaded in the local Qlik Sense Desktop Engine, export its
