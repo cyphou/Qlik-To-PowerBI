@@ -254,6 +254,30 @@ def _write_qvd_csv(qvd_path: Path, csv_path: Path, chunk_size: int, policy: str)
     return rows_written
 
 
+def generate_power_query_for_csv(csv_path: str | Path) -> str:
+    """Return a Power Query M expression that loads one exported QVD CSV."""
+    absolute_path = str(Path(csv_path).resolve())
+    escaped_path = absolute_path.replace('"', '""')
+    return "\n".join([
+        "let",
+        f'    Source = Csv.Document(File.Contents("{escaped_path}"), '
+        '[Delimiter=",", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),',
+        '    PromotedHeaders = Table.PromoteHeaders(Source, [PromoteAllScalars=true])',
+        "in",
+        "    PromotedHeaders",
+    ]) + "\n"
+
+
+def write_power_query_for_csv(csv_path: str | Path, output_path: str | Path) -> Path:
+    """Write a Power Query file for an existing CSV, without overwriting it."""
+    csv_path = Path(csv_path).resolve(strict=True)
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("x", encoding="utf-8", newline="") as handle:
+        handle.write(generate_power_query_for_csv(csv_path))
+    return output_path
+
+
 def _safe_stem(path: Path) -> str:
     stem = re.sub(r"[^A-Za-z0-9._-]+", "_", path.stem).strip("._-") or "qvd"
     suffix = hashlib.sha256(str(path).casefold().encode("utf-8")).hexdigest()[:8]
@@ -346,6 +370,11 @@ def extract_qvd_sources(
                 table_entry["status"] = "exported"
                 table_entry["output_sha256"] = _sha256_file(output_dir / csv_name)
                 table_entry["rows_written"] = written
+                query_name = Path(csv_name).with_suffix(".pq").name
+                query_path = write_power_query_for_csv(
+                    output_dir / csv_name, output_dir / "power_query" / query_name,
+                )
+                table_entry["power_query_file"] = (Path("power_query") / query_name).as_posix()
         except Exception as exc:
             logger.warning("QVD export failed for %s (%s)", qvd_path.name, type(exc).__name__)
             table_entry["status"] = "read_error"
@@ -354,6 +383,10 @@ def extract_qvd_sources(
             partial = output_dir / csv_name
             if partial.exists():
                 partial.unlink()
+            query_name = Path(csv_name).with_suffix(".pq").name
+            partial_query = output_dir / "power_query" / query_name
+            if partial_query.exists():
+                partial_query.unlink()
         manifest["tables"].append(table_entry)
 
     if any(entry["status"] != "resolved" for entry in manifest["references"]):

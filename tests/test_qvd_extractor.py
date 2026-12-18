@@ -6,7 +6,9 @@ import pytest
 from qlik_export.qvd_extractor import (
     extract_qvd_sources,
     find_qvd_references,
+    generate_power_query_for_csv,
     resolve_qvd_path,
+    write_power_query_for_csv,
 )
 
 
@@ -92,6 +94,10 @@ def test_qvd_dual_policy_exports_explicit_representation(synthetic_qvd, tmp_path
     table = manifest["tables"][0]
     assert table["status"] == "exported"
     assert table["rows"] == table["rows_written"] == 2
+    assert table["power_query_file"].startswith("power_query/")
+    query = (output / table["power_query_file"]).read_text(encoding="utf-8")
+    assert "Csv.Document(File.Contents(" in query
+    assert "QuoteStyle=QuoteStyle.Csv" in query
     with (output / table["output_file"]).open(encoding="utf-8-sig", newline="") as handle:
         rows = list(csv.DictReader(handle))
     assert rows[0]["Period"] == expected
@@ -112,3 +118,20 @@ def test_qvd_relative_resolution_reports_ambiguity(tmp_path):
     )
     assert resolved is None
     assert status == "ambiguous"
+
+
+def test_generated_power_query_escapes_quoted_paths(tmp_path):
+    csv_path = tmp_path / 'QVD "quoted".csv'
+    query = generate_power_query_for_csv(csv_path)
+    assert 'QVD ""quoted"".csv' in query
+    assert "Table.PromoteHeaders" in query
+
+
+def test_power_query_writer_does_not_overwrite_existing_file(tmp_path):
+    csv_path = tmp_path / "source.csv"
+    csv_path.write_text("A\n1\n", encoding="utf-8")
+    query_path = tmp_path / "source.pq"
+    query_path.write_text("user content", encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        write_power_query_for_csv(csv_path, query_path)
+    assert query_path.read_text(encoding="utf-8") == "user content"
